@@ -136,6 +136,27 @@ def assert_list_or_tuple(val: Any) -> None:
         raise RequestCorrupted(f'{val!r} should be a list or tuple')
 
 
+def validate_server_version_response(response: Any) -> str:
+    """Return the negotiated protocol version, or reject the server response."""
+    if not isinstance(response, (list, tuple)) or len(response) != 2:
+        raise GracefulDisconnect(f'malformed server.version response: {response!r}')
+    server_name, protocol_version = response
+    if not isinstance(server_name, str) or not isinstance(protocol_version, str):
+        raise GracefulDisconnect(f'malformed server.version response: {response!r}')
+    if re.fullmatch(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)',
+                    protocol_version) is None:
+        raise GracefulDisconnect(f'malformed negotiated protocol version: {protocol_version!r}')
+    negotiated = util.versiontuple(protocol_version)
+    minimum = util.versiontuple(version.PROTOCOL_MIN)
+    maximum = util.versiontuple(version.PROTOCOL_MAX)
+    if not minimum <= negotiated <= maximum:
+        raise GracefulDisconnect(
+            f'server violated protocol-version-negotiation. '
+            f'we asked for [{version.PROTOCOL_MIN!r}, {version.PROTOCOL_MAX!r}], '
+            f'they sent {protocol_version!r}')
+    return protocol_version
+
+
 class NotificationSession(RPCSession):
 
     def __init__(self, *args, interface: 'Interface', **kwargs):
@@ -366,6 +387,7 @@ class Interface(Logger):
         self.network = network
         self.proxy = MySocksProxy.from_proxy_dict(proxy)
         self.session = None  # type: Optional[NotificationSession]
+        self.negotiated_version = None  # type: Optional[str]
         self._ipaddr_bucket = None
 
         # Latest block header and corresponding height, as claimed by the server.
@@ -657,14 +679,14 @@ class Interface(Logger):
             self.session = session  # type: NotificationSession
             self.session.set_default_timeout(self.network.get_network_timeout_seconds(NetworkTimeout.Generic))
             try:
-                ver = await session.send_request('server.version', [self.client_name(), version.PROTOCOL_VERSION])
+                ver = await session.send_request(
+                    'server.version',
+                    [self.client_name(), [version.PROTOCOL_MIN, version.PROTOCOL_MAX]])
             except aiorpcx.jsonrpc.RPCError as e:
                 raise GracefulDisconnect(e)  # probably 'unsupported protocol version'
+            self.negotiated_version = validate_server_version_response(ver)
             if exit_early:
                 return
-            if ver[1] != version.PROTOCOL_VERSION:
-                raise GracefulDisconnect(f'server violated protocol-version-negotiation. '
-                                         f'we asked for {version.PROTOCOL_VERSION!r}, they sent {ver[1]!r}')
             if not self.network.check_interface_against_healthy_spread_of_connected_servers(self):
                 raise GracefulDisconnect(f'too many connected servers already '
                                          f'in bucket {self.bucket_based_on_ipaddress()}')
