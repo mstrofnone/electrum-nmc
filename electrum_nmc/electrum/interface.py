@@ -74,6 +74,10 @@ BUCKET_NAME_OF_ONION_SERVERS = 'onion'
 # of 10 MB works fine for Namecoin as of block height 418744 (5 MB fails after
 # height 155232); we set a limit of 20 MB so that we have extra wiggle room.
 MAX_INCOMING_MSG_SIZE = 20_000_000  # in bytes
+MAX_NAME_PROOF_ENTRIES = 36_001
+MAX_NAME_PROOF_TX_BYTES = 1_000_000
+MAX_NAME_PROOF_HEADER_BYTES = 80
+MAX_NAME_PROOF_HEADER_BRANCH = 64
 
 _KNOWN_NETWORK_PROTOCOLS = {'t', 's'}
 PREFERRED_NETWORK_PROTOCOL = 's'
@@ -155,6 +159,84 @@ def validate_server_version_response(response: Any) -> str:
             f'we asked for [{version.PROTOCOL_MIN!r}, {version.PROTOCOL_MAX!r}], '
             f'they sent {protocol_version!r}')
     return protocol_version
+
+
+def _assert_exact_fields(value: Any, fields: Set[str], description: str) -> dict:
+    if not isinstance(value, dict) or set(value) != fields:
+        raise RequestCorrupted(f'{description} has wrong fields: {value!r}')
+    return value
+
+
+def _assert_strict_integer(value: Any, *, positive: bool = False) -> int:
+    # bool is an int subclass, but is never a valid JSON height or position.
+    if type(value) is not int or value < 0 or (positive and value == 0):
+        qualifier = 'positive' if positive else 'non-negative'
+        raise RequestCorrupted(f'{value!r} should be a {qualifier} integer')
+    return value
+
+
+def parse_name_value_proof(response: Any, requested_sh: str) -> List[dict]:
+    """Validate and copy a blockchain.name.get_value_proof response."""
+    if not is_hash256_str(requested_sh):
+        raise ValueError(f'{requested_sh!r} is not a scripthash')
+    if not isinstance(response, dict) or set(response) != {requested_sh}:
+        raise RequestCorrupted('name proof map does not contain exactly the requested scripthash')
+    entries = response[requested_sh]
+    if not isinstance(entries, list):
+        raise RequestCorrupted('name proof history should be a list')
+    if len(entries) > MAX_NAME_PROOF_ENTRIES:
+        raise RequestCorrupted(f'name proof history too long: {len(entries)}')
+
+    result = []
+    txids = set()
+    previous_height = None
+    for item in entries:
+        item = _assert_exact_fields(
+            item, {'height', 'tx', 'tx_merkle'} | ({'header'} if isinstance(item, dict) and 'header' in item else set()),
+            'name proof entry')
+        height = _assert_strict_integer(item['height'], positive=True)
+        if previous_height is not None and height >= previous_height:
+            raise RequestCorrupted('name proof heights must be unique and strictly descending')
+        previous_height = height
+
+        raw_tx = item['tx']
+        if not is_hex_str(raw_tx) or not raw_tx or len(raw_tx) > 2 * MAX_NAME_PROOF_TX_BYTES:
+            raise RequestCorrupted('name proof transaction is missing, malformed, or oversized')
+        try:
+            tx = Transaction(raw_tx)
+            tx.deserialize()
+            txid = tx.txid()
+        except Exception as e:
+            raise RequestCorrupted('cannot deserialize name proof transaction') from e
+        if not is_hash256_str(txid):
+            raise RequestCorrupted('name proof transaction has no valid txid')
+        if txid in txids:
+            raise RequestCorrupted(f'name proof contains duplicate txid {txid}')
+        txids.add(txid)
+
+        tx_merkle = _assert_exact_fields(item['tx_merkle'], {'merkle', 'pos'}, 'tx_merkle')
+        _assert_strict_integer(tx_merkle['pos'])
+        merkle = tx_merkle['merkle']
+        if not isinstance(merkle, list) or len(merkle) > 30:
+            raise RequestCorrupted('transaction merkle branch should be a list of at most 30 hashes')
+        for node_hash in merkle:
+            assert_hash256_str(node_hash)
+
+        if 'header' in item:
+            header_proof = _assert_exact_fields(
+                item['header'], {'header', 'branch', 'root'}, 'checkpoint header proof')
+            if (not is_hex_str(header_proof['header'])
+                    or len(header_proof['header']) != 2 * MAX_NAME_PROOF_HEADER_BYTES):
+                raise RequestCorrupted('checkpoint header should be exactly 80 bytes of hex')
+            assert_hash256_str(header_proof['root'])
+            header_branch = header_proof['branch']
+            if (not isinstance(header_branch, list)
+                    or len(header_branch) > MAX_NAME_PROOF_HEADER_BRANCH):
+                raise RequestCorrupted('checkpoint header branch should be a bounded list')
+            for node_hash in header_branch:
+                assert_hash256_str(node_hash)
+        result.append(dict(item))
+    return result
 
 
 class NotificationSession(RPCSession):
@@ -984,6 +1066,17 @@ class Interface(Logger):
         if tx.txid() != tx_hash:
             raise RequestCorrupted(f"received tx does not match expected txid {tx_hash} (got {tx.txid()})")
         return raw
+
+    async def name_get_value_proof(self, sh: str, *, timeout=None) -> List[dict]:
+        if not is_hash256_str(sh):
+            raise ValueError(f'{sh!r} is not a scripthash')
+        if (self.negotiated_version is None
+                or util.versiontuple(self.negotiated_version) < util.versiontuple('1.4.3')):
+            raise RuntimeError('name_get_value_proof requires negotiated protocol 1.4.3')
+        proof = await self.session.send_request(
+            'blockchain.name.get_value_proof',
+            [sh, constants.net.max_checkpoint()], timeout=timeout)
+        return parse_name_value_proof(proof, sh)
 
     async def get_history_for_scripthash(self, sh: str) -> List[dict]:
         if not is_hash256_str(sh):
