@@ -33,6 +33,7 @@ import base64
 import operator
 import asyncio
 import inspect
+import aiorpcx
 from functools import wraps, partial
 from itertools import repeat
 from decimal import Decimal
@@ -64,6 +65,9 @@ from .simple_config import SimpleConfig
 from .invoices import LNInvoice
 from . import submarine_swaps
 from . import constants
+from .name_spv import (BlockchainChangedDuringNameProof, MissingNameProofHeader,
+                       verify_name_proof_chain)
+from .network import UntrustedServerReturnedError
 
 
 if TYPE_CHECKING:
@@ -1447,6 +1451,31 @@ class Commands:
         identifier_bytes = name_from_str(identifier, name_encoding)
         sh = name_identifier_to_scripthash(identifier_bytes)
 
+        interface = self.network.interface
+        negotiated_version = getattr(interface, 'negotiated_version', None)
+        try:
+            use_name_proof = (negotiated_version is not None
+                              and util.versiontuple(negotiated_version) >= (1, 4, 3))
+        except (TypeError, ValueError):
+            use_name_proof = False
+        if use_name_proof:
+            try:
+                proof_entries = await self.network.name_get_value_proof(sh)
+            except UntrustedServerReturnedError as e:
+                original = e.original_exception
+                if (not isinstance(original, aiorpcx.jsonrpc.CodeMessageError)
+                        or original.code != aiorpcx.jsonrpc.JSONRPC.METHOD_NOT_FOUND):
+                    raise
+                # A capable server might be mid-upgrade or have the method
+                # disabled.  This is the only permitted legacy fallback.
+                self.network.logger.warning(
+                    'server negotiated 1.4.3 but has no name proof method; using legacy history once')
+            else:
+                return await self._name_show_from_proof(
+                    identifier_bytes, proof_entries,
+                    name_encoding=name_encoding, value_encoding=value_encoding,
+                    wallet=wallet)
+
         txs = await self.network.get_history_for_scripthash(sh)
 
         # Check the blockchain height (local and server chains)
@@ -1605,6 +1634,95 @@ class Commands:
                     }
 
         raise Exception("missing name op (txid {})".format(txid))
+
+    @staticmethod
+    def _check_name_update_height(height: int, local_chain_height: int, server_chain_height: int) -> None:
+        """Apply legacy newest-update expiration/depth policy to a proof."""
+        max_chain_height = max(local_chain_height, server_chain_height)
+        unexpired_height = max_chain_height - constants.net.NAME_EXPIRATION + 1
+        un_semi_expired_height = max_chain_height - constants.net.NAME_SEMI_EXPIRATION + 1
+        unverified_height = local_chain_height - 12 + 1
+        unmined_height = max_chain_height - 18 + 1
+        if height < unexpired_height:
+            raise NameExpiredError(
+                "Name is purportedly expired (latest renewal height {}, latest unexpired height {})"
+                .format(height, unexpired_height))
+        if height < un_semi_expired_height:
+            raise NameSemiExpiredError(
+                "Name is purportedly semi-expired (latest renewal height {}, latest un-semi-expired height {}); "
+                "if this name is yours, renew it ASAP to restore resolution and avoid losing ownership of the name"
+                .format(height, un_semi_expired_height))
+        if height > unverified_height:
+            if height > unmined_height:
+                raise NameUnconfirmedError(
+                    'Name is purportedly unconfirmed (registration height {}, latest verified height {})'
+                    .format(height, unverified_height))
+            raise NotSynchronizedException(
+                'The blockchain is still syncing (latest purported transaction height {}, '
+                'local chain height {}, server chain height {})'
+                .format(height, local_chain_height, server_chain_height))
+
+    async def _name_show_from_proof(self, identifier_bytes, proof_entries, *,
+                                    name_encoding, value_encoding, wallet=None):
+        if not proof_entries:
+            raise NameNeverExistedError("Name purportedly never existed")
+
+        # As in legacy name_show, checkpoint-region headers might be absent
+        # until their containing chunk is requested.
+        max_checkpoint = constants.net.max_checkpoint()
+        for height in sorted({entry['height'] for entry in proof_entries}):
+            if (self.network.blockchain().read_header(height) is None
+                    and height <= max_checkpoint):
+                await self.network.request_chunk(height, None)
+
+        # Header sync and reorgs take bhi_lock.  Verify and format against one
+        # chain view, then detect any change before releasing the result.
+        async with self.network.bhi_lock:
+            chain = self.network.blockchain()
+            local_chain_height = self.network.get_local_height()
+            server_chain_height = self.network.get_server_height()
+            self._check_name_update_height(
+                proof_entries[0]['height'], local_chain_height, server_chain_height)
+            headers = {}
+            for entry in proof_entries:
+                height = entry['height']
+                header = chain.read_header(height)
+                if header is None:
+                    raise MissingNameProofHeader(height)
+                headers[height] = header
+            verified = verify_name_proof_chain(
+                proof_entries, identifier_bytes, headers,
+                max_checkpoint=max_checkpoint,
+                expiration=constants.net.NAME_EXPIRATION)
+            newest = verified[0]
+            if (self.network.blockchain() is not chain
+                    or self.network.get_local_height() != local_chain_height
+                    or self.network.get_server_height() != server_chain_height):
+                raise BlockchainChangedDuringNameProof(
+                    'blockchain view changed during name proof verification')
+
+            name_op = newest.name_output.name_op
+            expires_in, expires_time = name_expiration_datetime_estimate(newest.height, chain)
+            semi_expires_in, semi_expires_time = name_expiration_datetime_estimate(
+                newest.height, chain, blocks_func=name_semi_expires_in)
+            is_mine = wallet.is_mine(newest.name_output.address) if wallet else None
+            return {
+                "name": name_to_str(name_op["name"], name_encoding),
+                "name_encoding": name_encoding.value,
+                "value": name_to_str(name_op["value"], value_encoding),
+                "value_encoding": value_encoding.value,
+                "txid": newest.txid,
+                "vout": newest.name_vout,
+                "address": newest.name_output.address,
+                "height": newest.height,
+                "expires_in": expires_in,
+                "expires_time": round(expires_time.timestamp()),
+                "expired": False,
+                "semi_expires_in": semi_expires_in,
+                "semi_expires_time": round(semi_expires_time.timestamp()),
+                "semi_expired": False,
+                "ismine": is_mine,
+            }
 
     @command('w')
     async def removelocaltx(self, txid, wallet: Abstract_Wallet = None):
