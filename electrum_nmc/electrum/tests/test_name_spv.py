@@ -229,6 +229,25 @@ class TestNameProofVerification(unittest.TestCase):
                         {100: oldest_header, 36_099: newest_header})
         self.assertEqual(2, len(result))
 
+    def test_core_height_dependent_expiration_boundary(self):
+        # At height 24,000 Core uses a 12,000-block expiration depth.  The
+        # modern 36,000-block constant must not resurrect an expired update.
+        oldest = make_name_tx()
+        newest = make_name_tx(
+            op=OP_NAME_UPDATE, prevout=(oldest.txid(), 0))
+        oldest_entry, oldest_header = make_entry(oldest, 12_000)
+        newest_entry, newest_header = make_entry(newest, 24_000)
+        with self.assertRaisesRegex(NameProofVerificationError, r'\[1, 12000\)'):
+            verify([newest_entry, oldest_entry],
+                   {12_000: oldest_header, 24_000: newest_header},
+                   expiration=None)
+
+        oldest_entry, oldest_header = make_entry(oldest, 12_001)
+        result = verify([newest_entry, oldest_entry],
+                        {12_001: oldest_header, 24_000: newest_header},
+                        expiration=None)
+        self.assertEqual(2, len(result))
+
 
 if __name__ == '__main__':
     unittest.main()

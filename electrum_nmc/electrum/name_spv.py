@@ -37,6 +37,18 @@ class BlockchainChangedDuringNameProof(NameProofVerificationError):
     """The local/server chain view changed while a proof was being checked."""
 
 
+def name_expiration_at(height: int) -> int:
+    """Return Core's expiration depth at the update being connected."""
+    if constants.net.NAME_EXPIRATION == 30:  # regtest
+        return 30
+    # Mainnet and testnet activated the 36k rule gradually at 24k/48k.
+    if height < 24_000:
+        return 12_000
+    if height < 48_000:
+        return height - 12_000
+    return constants.net.NAME_EXPIRATION
+
+
 @dataclass(frozen=True)
 class VerifiedNameUpdate:
     height: int
@@ -90,8 +102,6 @@ def verify_name_proof_chain(
     """Verify newest-first proof entries against authenticated local headers."""
     if max_checkpoint is None:
         max_checkpoint = constants.net.max_checkpoint()
-    if expiration is None:
-        expiration = constants.net.NAME_EXPIRATION
 
     verified = []
     previous_height = None
@@ -136,9 +146,11 @@ def verify_name_proof_chain(
                 f'update {newer.txid} does not have exactly one input spending '
                 f'{older.txid}:{older.name_vout}')
         gap = newer.height - older.height
-        if gap <= 0 or gap >= expiration:
+        expiration_depth = (name_expiration_at(newer.height)
+                            if expiration is None else expiration)
+        if gap <= 0 or gap >= expiration_depth:
             raise NameProofVerificationError(
-                f'name update expiration gap {gap} is outside [1, {expiration})')
+                f'name update expiration gap {gap} is outside [1, {expiration_depth})')
 
     if verified:
         oldest = verified[-1]

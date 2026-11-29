@@ -1692,8 +1692,7 @@ class Commands:
                 headers[height] = header
             verified = verify_name_proof_chain(
                 proof_entries, identifier_bytes, headers,
-                max_checkpoint=max_checkpoint,
-                expiration=constants.net.NAME_EXPIRATION)
+                max_checkpoint=max_checkpoint)
             newest = verified[0]
             if (self.network.blockchain() is not chain
                     or self.network.get_local_height() != local_chain_height

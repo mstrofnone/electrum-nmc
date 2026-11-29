@@ -180,6 +180,20 @@ class TestNameShowProof(unittest.IsolatedAsyncioTestCase):
             await make_commands(network).name_show('d/example')
         network.get_history_for_scripthash.assert_not_awaited()
 
+    async def test_command_uses_historical_expiration_for_update_gaps(self):
+        oldest = make_name_tx()
+        newest = make_name_tx(
+            op=OP_NAME_UPDATE, prevout=(oldest.txid(), 0))
+        newest_entry, newest_header = make_entry(newest, 24_000)
+        oldest_entry, oldest_header = make_entry(oldest, 12_000)
+        chain = FakeChain(
+            {24_000: newest_header, 12_000: oldest_header}, tip=24_020)
+        network = FakeNetwork(chain)
+        network.name_get_value_proof.return_value = [newest_entry, oldest_entry]
+        with self.assertRaisesRegex(NameProofVerificationError, r'\[1, 12000\)'):
+            await make_commands(network).name_show('d/example')
+        network.get_history_for_scripthash.assert_not_awaited()
+
 
 class TestNewestUpdatePolicy(unittest.TestCase):
 
