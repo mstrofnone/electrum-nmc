@@ -63,6 +63,18 @@ class Test_auxpow(SequentialTestCase):
         if fix_merkle_root:
             update_merkle_root_to_match_coinbase(auxpow_header)
 
+    def test_deserialize_checkpoint_auxpow_only_when_explicitly_allowed(self):
+        data = bfh(namecoin_header_37174)
+        with self.assertRaises(Exception):
+            blockchain.deserialize_full_header(data, 37_174)
+        header, end_position = blockchain.deserialize_full_header(
+            data, 37_174, expect_trailing_data=True,
+            allow_checkpoint_auxpow=True)
+        self.assertEqual(len(data), end_position)
+        self.assertIn('auxpow', header)
+        self.assertEqual(
+            data[:blockchain.HEADER_SIZE], bfh(blockchain.serialize_header(header)))
+
     # Deserialize the AuxPoW header from Namecoin block #37,174.
     # This height was chosen because it has large, non-equal lengths of the
     # coinbase and chain Merkle branches.  It has an explicit coinbase MM

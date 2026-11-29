@@ -735,16 +735,19 @@ class Interface(Logger):
         # size by an unpredictable amount.
         if len(res['hex']) < expected_hex_size:
             raise RequestCorrupted('inconsistent chunk hex and count (AuxPoW)')
-        # If this chunk is covered by a checkpoint, then AuxPoW is stripped,
-        # thus we should exactly match the Bitcoin-expected size.
-        if cp_height != 0 and len(res['hex']) != expected_hex_size:
-            raise RequestCorrupted('inconsistent chunk hex and count (non-AuxPoW)')
+        # ElectrumX normally strips AuxPoW for checkpointed chunks, but some
+        # 1.4.3 servers return full AuxPoW serialization.  Accept the latter
+        # only through the authenticated chunk verifier, which checks every
+        # pure header against the local chain and strips AuxPoW before storage.
+        allow_checkpoint_auxpow = cp_height != 0 and len(res['hex']) > expected_hex_size
         # we never request more than 2016 headers, but we enforce those fit in a single response
         if res['max'] < 2016:
             raise RequestCorrupted(f"server uses too low 'max' count for block.headers: {res['max']} < 2016")
         if res['count'] != size:
             raise RequestCorrupted(f"expected {size} headers but only got {res['count']}")
-        conn = self.blockchain.connect_chunk(index, res['hex'])
+        conn = self.blockchain.connect_chunk(
+            index, res['hex'], allow_checkpoint_auxpow=allow_checkpoint_auxpow,
+            expected_count=res['count'])
         if not conn:
             return conn, 0
         return conn, res['count']

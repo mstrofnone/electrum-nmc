@@ -74,7 +74,8 @@ def deserialize_pure_header(s: bytes, height: int) -> dict:
     return h
 
 
-def deserialize_full_header(s: bytes, height: int, expect_trailing_data=False, start_position=0):
+def deserialize_full_header(s: bytes, height: int, expect_trailing_data=False, start_position=0,
+                            allow_checkpoint_auxpow=False):
     """Deserialises a full block header which may include AuxPoW.
 
     If expect_trailing_data is true, then we allow trailing data and return
@@ -87,7 +88,8 @@ def deserialize_full_header(s: bytes, height: int, expect_trailing_data=False, s
     h = deserialize_pure_header(pure_header_bytes, height)
     start_position += HEADER_SIZE
 
-    if auxpow.auxpow_active(h) and height > constants.net.max_checkpoint():
+    if (auxpow.auxpow_active(h)
+            and (height > constants.net.max_checkpoint() or allow_checkpoint_auxpow)):
         h['auxpow'], start_position = auxpow.deserialize_auxpow_header(h, s, start_position=start_position)
 
     if expect_trailing_data:
@@ -343,7 +345,8 @@ class Blockchain(Logger):
             if block_hash_as_num > target:
                 raise Exception(f"insufficient proof of work: {block_hash_as_num} vs target {target}")
 
-    def verify_chunk(self, index: int, data: bytes) -> bytes:
+    def verify_chunk(self, index: int, data: bytes, *,
+                     allow_checkpoint_auxpow=False, expected_count=None) -> bytes:
         stripped = bytearray()
         start_position = 0
         start_height = index * 2016
@@ -360,12 +363,18 @@ class Blockchain(Logger):
             # Strip auxpow header for disk
             stripped.extend(data[start_position:start_position+HEADER_SIZE])
 
-            header, start_position = deserialize_full_header(data, index*2016 + i, expect_trailing_data=True, start_position=start_position)
+            header, start_position = deserialize_full_header(
+                data, index*2016 + i, expect_trailing_data=True,
+                start_position=start_position,
+                allow_checkpoint_auxpow=allow_checkpoint_auxpow)
             self.verify_header(header, prev_hash, target, expected_header_hash)
             prev_hash = hash_header(header)
 
             i = i + 1
 
+        if expected_count is not None and i != expected_count:
+            raise InvalidHeader(
+                f'chunk contains {i} headers, expected {expected_count}')
         return bytes(stripped)
 
     @with_lock
@@ -667,12 +676,15 @@ class Blockchain(Logger):
             return False
         return True
 
-    def connect_chunk(self, idx: int, hexdata: str) -> bool:
+    def connect_chunk(self, idx: int, hexdata: str, *,
+                      allow_checkpoint_auxpow=False, expected_count=None) -> bool:
         assert idx >= 0, idx
         try:
             data = bfh(hexdata)
             # verify_chunk also strips the AuxPoW headers
-            data = self.verify_chunk(idx, data)
+            data = self.verify_chunk(
+                idx, data, allow_checkpoint_auxpow=allow_checkpoint_auxpow,
+                expected_count=expected_count)
             self.save_chunk(idx, data)
             return True
         except BaseException as e:
