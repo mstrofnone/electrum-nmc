@@ -11,6 +11,7 @@ from electrum.network import filter_version
 from electrum import version
 from electrum.names import name_identifier_to_scripthash
 from .test_transaction import signed_blob as RAW_TX, v2_blob as RAW_TX_2
+from .test_auxpow import namecoin_header_37174
 
 
 SH = name_identifier_to_scripthash(b'd/example')
@@ -195,6 +196,26 @@ class TestNameProofRequest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await interface.name_get_value_proof(SH)
         interface.session.send_request.assert_not_awaited()
+
+    async def test_checkpoint_chunk_accepts_full_auxpow_serialization(self):
+        # ElectrumX 1.4.3 can return full AuxPoW headers even with a nonzero
+        # checkpoint.  The authenticated chunk verifier must strip and verify
+        # them instead of rejecting the response solely for exceeding 80*count.
+        interface = Interface.__new__(Interface)
+        interface.logger = mock.Mock()
+        interface._requested_chunks = set()
+        interface.session = mock.Mock()
+        interface.session.send_request = mock.AsyncMock(return_value={
+            'count': 1, 'max': 2016, 'hex': namecoin_header_37174,
+        })
+        interface.blockchain = mock.Mock()
+        interface.blockchain.connect_chunk.return_value = True
+        height = 18 * 2016
+        result = await interface.request_chunk(height, height)
+        self.assertEqual((True, 1), result)
+        interface.blockchain.connect_chunk.assert_called_once_with(
+            18, namecoin_header_37174,
+            allow_checkpoint_auxpow=True, expected_count=1)
 
 
 if __name__ == '__main__':

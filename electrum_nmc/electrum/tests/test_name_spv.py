@@ -186,7 +186,6 @@ class TestNameProofVerification(unittest.TestCase):
             make_name_tx(version=2),
             make_name_tx(multiple_name_outputs=True),
             make_name_tx(op=OP_NAME_NEW),
-            make_name_tx(amount=COIN // 100 - 1),
         ]
         for tx in transactions:
             entry, header = make_entry(tx, 100)
@@ -199,6 +198,26 @@ class TestNameProofVerification(unittest.TestCase):
         entry['tx'] = oversized.serialize()
         with self.assertRaises(NameProofVerificationError):
             verify([entry], {100: header})
+
+    def test_name_amount_activation_boundary(self):
+        # Mainnet permitted a zero locked amount before block 212500.  Applying
+        # the later 0.01 NMC rule retroactively rejects authentic old proofs.
+        early_tx = make_name_tx(amount=0)
+        early_entry, early_header = make_entry(early_tx, 212_499)
+        result = verify([early_entry], {212_499: early_header})
+        self.assertEqual(early_tx.txid(), result[0].txid)
+
+        for amount in (0, COIN // 100 - 1):
+            modern_tx = make_name_tx(amount=amount)
+            modern_entry, modern_header = make_entry(modern_tx, 212_500)
+            with self.subTest(amount=amount), self.assertRaisesRegex(
+                    NameProofVerificationError, 'invalid amount'):
+                verify([modern_entry], {212_500: modern_header})
+
+        minimum_tx = make_name_tx(amount=COIN // 100)
+        minimum_entry, minimum_header = make_entry(minimum_tx, 212_500)
+        result = verify([minimum_entry], {212_500: minimum_header})
+        self.assertEqual(minimum_tx.txid(), result[0].txid)
 
     def test_non_oldest_firstupdate_and_unanchored_update(self):
         oldest = make_name_tx()
