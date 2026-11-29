@@ -1668,12 +1668,16 @@ class Commands:
             raise NameNeverExistedError("Name purportedly never existed")
 
         # As in legacy name_show, checkpoint-region headers might be absent
-        # until their containing chunk is requested.
+        # until their containing chunk is requested.  A long proof can have
+        # many updates in one chunk, so request each missing chunk only once.
         max_checkpoint = constants.net.max_checkpoint()
-        for height in sorted({entry['height'] for entry in proof_entries}):
-            if (self.network.blockchain().read_header(height) is None
-                    and height <= max_checkpoint):
-                await self.network.request_chunk(height, None)
+        missing_chunks = {
+            entry['height'] // 2016 for entry in proof_entries
+            if entry['height'] <= max_checkpoint
+            and self.network.blockchain().read_header(entry['height']) is None
+        }
+        for chunk_index in sorted(missing_chunks):
+            await self.network.request_chunk(chunk_index * 2016, None)
 
         # Header sync and reorgs take bhi_lock.  Verify and format against one
         # chain view, then detect any change before releasing the result.

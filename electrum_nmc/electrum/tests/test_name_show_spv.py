@@ -162,19 +162,24 @@ class TestNameShowProof(unittest.IsolatedAsyncioTestCase):
         network.get_history_for_scripthash.assert_not_awaited()
 
     async def test_missing_checkpoint_chunk_is_requested(self):
-        tx = make_name_tx()
-        entry, header = make_entry(tx, 50)
+        oldest = make_name_tx()
+        newest = make_name_tx(
+            op=OP_NAME_UPDATE, value=b'newest', prevout=(oldest.txid(), 0))
+        newest_entry, newest_header = make_entry(newest, 60)
+        oldest_entry, oldest_header = make_entry(oldest, 50)
         chain = FakeChain({})
         network = FakeNetwork(chain)
-        network.name_get_value_proof.return_value = [entry]
+        network.name_get_value_proof.return_value = [newest_entry, oldest_entry]
 
         async def add_chunk(height, unused_tip):
-            chain.headers[height] = header
+            self.assertEqual(0, height)
+            chain.headers[60] = newest_header
+            chain.headers[50] = oldest_header
 
         network.request_chunk.side_effect = add_chunk
         result = await make_commands(network).name_show('d/example')
-        self.assertEqual(tx.txid(), result['txid'])
-        network.request_chunk.assert_awaited_once_with(50, None)
+        self.assertEqual(newest.txid(), result['txid'])
+        network.request_chunk.assert_awaited_once_with(0, None)
 
     async def test_chain_view_change_fails_closed(self):
         tx = make_name_tx()
