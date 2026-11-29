@@ -69,6 +69,12 @@ def make_commands(network):
 
 class TestNameShowProof(unittest.IsolatedAsyncioTestCase):
 
+    @classmethod
+    def tearDownClass(cls):
+        super().tearDownClass()
+        # Do not leak IsolatedAsyncioTestCase's empty loop policy to legacy tests.
+        asyncio.set_event_loop(asyncio.new_event_loop())
+
     async def test_valid_proof_preserves_result_shape(self):
         oldest = make_name_tx()
         newest = make_name_tx(

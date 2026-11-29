@@ -21,6 +21,12 @@ class Lookup:
 
 class TestIFAResolver(unittest.IsolatedAsyncioTestCase):
 
+    @classmethod
+    def tearDownClass(cls):
+        super().tearDownClass()
+        # Electrum's older synchronous tests expect a default event loop.
+        asyncio.set_event_loop(asyncio.new_event_loop())
+
     async def test_direct_and_earlier_import_precedence(self):
         lookup = Lookup({
             'd/root': {

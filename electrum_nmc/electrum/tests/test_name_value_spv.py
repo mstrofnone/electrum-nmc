@@ -1,3 +1,4 @@
+import asyncio
 import copy
 import unittest
 from unittest import mock
@@ -168,6 +169,12 @@ class TestNameProofTransport(unittest.TestCase):
 
 
 class TestNameProofRequest(unittest.IsolatedAsyncioTestCase):
+
+    @classmethod
+    def tearDownClass(cls):
+        super().tearDownClass()
+        # Preserve compatibility with Electrum's older synchronous test cases.
+        asyncio.set_event_loop(asyncio.new_event_loop())
 
     async def test_request_uses_checkpoint_and_actual_negotiated_version(self):
         interface = Interface.__new__(Interface)
