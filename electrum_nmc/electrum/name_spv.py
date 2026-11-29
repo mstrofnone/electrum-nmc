@@ -59,7 +59,7 @@ class VerifiedNameUpdate:
     header: dict
 
 
-def _validate_name_output(tx: Transaction, identifier: bytes) -> tuple:
+def _validate_name_output(tx: Transaction, identifier: bytes, height: int) -> tuple:
     if tx.version != NAMECOIN_VERSION:
         raise NameProofVerificationError(
             f'transaction {tx.txid()} has non-Namecoin version {tx.version}')
@@ -73,9 +73,12 @@ def _validate_name_output(tx: Transaction, identifier: bytes) -> tuple:
         raise NameProofVerificationError('name output is not NAME_FIRSTUPDATE or NAME_UPDATE')
     if name_op.get('name') != identifier or 'value' not in name_op:
         raise NameProofVerificationError('name output has the wrong identifier or no value')
+    # Core activated the 0.01 NMC minimum at mainnet height 212500;
+    # testnet and regtest have always required it.  Do not apply the modern
+    # rule retroactively when authenticating historical update chains.
+    minimum_amount = COIN // 100 if constants.net.TESTNET or height >= 212_500 else 0
     if (type(output.value) is not int
-            or not 0 <= output.value <= TOTAL_COIN_SUPPLY_LIMIT_IN_BTC * COIN
-            or output.value_display < 0):
+            or not minimum_amount <= output.value <= TOTAL_COIN_SUPPLY_LIMIT_IN_BTC * COIN):
         raise NameProofVerificationError('name output has an invalid amount')
     return tx.outputs().index(output), output
 
@@ -128,7 +131,7 @@ def verify_name_proof_chain(
         except MerkleVerificationFailure as e:
             raise NameProofVerificationError(
                 f'transaction {txid} is not included at height {height}') from e
-        name_vout, name_output = _validate_name_output(tx, identifier)
+        name_vout, name_output = _validate_name_output(tx, identifier, height)
         verified.append(VerifiedNameUpdate(
             height=height, tx=tx, txid=txid, name_vout=name_vout,
             name_output=name_output, header=header))
