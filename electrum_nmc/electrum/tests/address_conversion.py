@@ -105,22 +105,22 @@ def frombtc(inp: str) -> str:
 def convert_bech32(inp: str, new_hrp: str) -> str:
     """Converts a bech32 input to another HRP"""
 
-    _, data = segwit_addr.bech32_decode(inp)
-    if data is None:
+    encoding, _, data = segwit_addr.bech32_decode(inp)
+    if encoding is None or data is None:
         raise AssertionError(f"Invalid bech32 for conversion: {inp}")
 
-    return segwit_addr.bech32_encode(new_hrp, data)
+    return segwit_addr.bech32_encode(encoding, new_hrp, data)
 
 
 def convert_ln_bech32(inp: str, new_base_hrp: str) -> str:
     """Converts a Lightning address in bech32 format to another base HRP"""
 
-    old_hrp, data = segwit_addr.bech32_decode(inp, ignore_long_length=True)
-    if data is None:
+    encoding, old_hrp, data = segwit_addr.bech32_decode(inp, ignore_long_length=True)
+    if encoding is None or data is None:
         raise AssertionError(f"Invalid bech32 for conversion: {inp}")
 
     new_hrp = "ln" + new_base_hrp + old_hrp[4:]
-    return segwit_addr.bech32_encode(new_hrp, data)
+    return segwit_addr.bech32_encode(encoding, new_hrp, data)
 
 def frombtcbytes(inp: bytes) -> bytes:
     # Handle genesis block hashes, e.g. from Lightning messages
