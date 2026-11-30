@@ -1,7 +1,9 @@
 ELECTRUM_VERSION = '4.1.0'     # version of the client package
 APK_VERSION = '4.1.0.0'        # read by buildozer.spec
 
-PROTOCOL_VERSION = '1.4.1'     # protocol version requested
+PROTOCOL_MIN = '1.4.1'         # minimum Electrum protocol version
+PROTOCOL_MAX = '1.4.3'         # maximum Electrum protocol version
+PROTOCOL_VERSION = PROTOCOL_MIN  # compatibility alias used by peer filtering
 
 # The hash of the mnemonic seed must begin with this
 SEED_PREFIX        = '01'      # Standard wallet
