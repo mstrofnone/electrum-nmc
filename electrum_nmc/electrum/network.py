@@ -21,6 +21,7 @@
 # CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 import asyncio
+import math
 import time
 import queue
 import os
@@ -1213,6 +1214,16 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
             await asyncio.gather(*tasks, return_exceptions=True)
 
     @staticmethod
+    def _validate_name_proof_timeout(name: str, value: float) -> None:
+        valid = type(value) in (int, float) and value > 0
+        try:
+            valid = valid and math.isfinite(value)
+        except OverflowError:
+            valid = False
+        if not valid:
+            raise ValueError(f'{name} must be finite and greater than zero')
+
+    @staticmethod
     def _name_proof_remaining(deadline: float) -> float:
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
@@ -1251,8 +1262,7 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
         if max_entries > 100:
             raise ValueError('max_entries cannot exceed 100')
         for name, value in (('page_timeout', page_timeout), ('timeout', timeout)):
-            if type(value) not in (int, float) or value <= 0:
-                raise ValueError(f'{name} must be positive')
+            self._validate_name_proof_timeout(name, value)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout if _deadline is None else _deadline
         budget = {'pages': 0, 'entries': 0, 'bytes': 0} if _budget is None else _budget
@@ -1326,8 +1336,10 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
             pages_seen += 1
             if budget['entries'] > max_total_entries:
                 raise NameProofPaginationLimit('name proof aggregate entry budget exhausted')
+            self._name_proof_remaining(deadline)
             yield page
             if page.complete:
+                self._name_proof_remaining(deadline)
                 return
             cursor = page.next_cursor
 
@@ -1345,6 +1357,8 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
         Only disconnect/interface/snapshot failures can cause one page-zero
         restart.  All attempts share the original monotonic deadline/budgets.
         """
+        self._validate_name_proof_timeout('page_timeout', page_timeout)
+        self._validate_name_proof_timeout('timeout', timeout)
         deadline = asyncio.get_running_loop().time() + timeout
         budget = {'pages': 0, 'entries': 0, 'bytes': 0}
         for attempt in range(2):
@@ -1381,7 +1395,9 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
                 raise RequestCorrupted('name proof iterator ended without a terminal page')
             if not entries and terminal != 'history_end':
                 raise RequestCorrupted('empty aggregate has a non-history terminal')
-            return NameProofHistory(tuple(entries), snapshot, terminal)
+            history = NameProofHistory(tuple(entries), snapshot, terminal)
+            self._name_proof_remaining(deadline)
+            return history
         raise AssertionError('unreachable')
 
     @best_effort_reliable

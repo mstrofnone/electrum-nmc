@@ -1,5 +1,6 @@
 import asyncio
 import unittest
+from unittest import mock
 
 from aiorpcx.jsonrpc import JSONRPC, RPCError
 
@@ -8,6 +9,7 @@ from electrum.interface import (
     RequestCorrupted, RequestTimedOut, parse_name_proof_page_features,
     parse_name_value_proof_page)
 from electrum.network import Network, UntrustedServerReturnedError
+from electrum import network as network_module
 
 from .test_name_spv import make_entry as make_verified_entry, make_name_tx
 from .test_name_value_spv import SH, make_features, response_wire_bytes
@@ -81,6 +83,17 @@ async def collect_pages(network, **kwargs):
         page async for page in network.iter_name_value_proof_pages(
             SH, cp_height=0, **kwargs)
     ]
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def time(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
 
 
 class TestNameProofPagination(unittest.IsolatedAsyncioTestCase):
@@ -174,6 +187,88 @@ class TestNameProofPagination(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(NameProofPaginationLimit):
                 await collect_pages(make_network(interface), _deadline=deadline)
         self.assertEqual(0, interface.features_calls)
+
+    async def test_timeouts_are_strictly_positive_finite_numbers(self):
+        invalid = (0, -1, float('nan'), float('inf'), float('-inf'), True, False)
+        operations = (
+            ('aggregate', lambda network, options: (
+                network.name_get_value_proof_complete(SH, cp_height=0, **options))),
+            ('iterator', lambda network, options: (
+                collect_pages(network, **options))),
+        )
+        for operation_name, operation in operations:
+            for option in ('page_timeout', 'timeout'):
+                for value in invalid:
+                    with self.subTest(
+                            operation=operation_name, option=option, value=value):
+                        interface = FakeInterface([make_page(make_updates(1))])
+                        network = make_network(interface)
+                        with self.assertRaisesRegex(ValueError, 'finite and greater than zero'):
+                            await operation(network, {option: value})
+                        self.assertEqual(0, interface.features_calls)
+                        self.assertEqual([], interface.calls)
+
+        for option, value in (
+                ('page_timeout', 1), ('page_timeout', 0.5),
+                ('timeout', 1), ('timeout', 0.5)):
+            with self.subTest(valid=True, option=option, value=value):
+                interface = FakeInterface([make_page(make_updates(1))])
+                history = await make_network(interface).name_get_value_proof_complete(
+                    SH, cp_height=0, **{option: value})
+                self.assertEqual(1, len(history.entries))
+
+    async def test_final_page_processing_overrun_is_rejected(self):
+        clock = FakeClock()
+        interface = FakeInterface([make_page(make_updates(1))])
+        real_txid = network_module._name_proof_entry_txid
+
+        def advance_after_processing(entry):
+            txid = real_txid(entry)
+            clock.advance(1)
+            return txid
+
+        with mock.patch.object(asyncio.get_running_loop(), 'time', new=clock.time), \
+                mock.patch.object(
+                    network_module, '_name_proof_entry_txid', new=advance_after_processing):
+            with self.assertRaisesRegex(NameProofPaginationLimit, 'deadline exhausted'):
+                await make_network(interface).name_get_value_proof_complete(
+                    SH, cp_height=0, timeout=1)
+        self.assertEqual(1, len(interface.calls))
+
+    async def test_final_page_consumer_overrun_is_rejected_after_yield(self):
+        clock = FakeClock()
+        interface = FakeInterface([make_page(make_updates(1))])
+        seen = []
+        with mock.patch.object(asyncio.get_running_loop(), 'time', new=clock.time):
+            with self.assertRaisesRegex(NameProofPaginationLimit, 'deadline exhausted'):
+                async for page in make_network(interface).iter_name_value_proof_pages(
+                        SH, cp_height=0, timeout=1):
+                    seen.append(page)
+                    clock.advance(1)
+        self.assertEqual(1, len(seen))
+        self.assertTrue(seen[0].complete)
+        self.assertEqual(1, len(interface.calls))
+
+    async def test_deadline_expires_immediately_before_aggregate_return(self):
+        for label, updates in (('history', make_updates(1)), ('empty', [])):
+            with self.subTest(label=label):
+                clock = FakeClock()
+                interface = FakeInterface([make_page(updates)])
+                real_history = network_module.NameProofHistory
+
+                def advance_before_return(*args):
+                    history = real_history(*args)
+                    clock.advance(1)
+                    return history
+
+                with mock.patch.object(asyncio.get_running_loop(), 'time', new=clock.time), \
+                        mock.patch.object(
+                            network_module, 'NameProofHistory', new=advance_before_return):
+                    with self.assertRaisesRegex(
+                            NameProofPaginationLimit, 'deadline exhausted'):
+                        await make_network(interface).name_get_value_proof_complete(
+                            SH, cp_height=0, timeout=1)
+                self.assertEqual(1, len(interface.calls))
 
     async def test_oversized_later_wire_frame_stops_before_next_request(self):
         first = make_page(
