@@ -5,14 +5,15 @@ import unittest
 from unittest import mock
 
 from aiorpcx import NewlineFramer
-from aiorpcx.jsonrpc import JSONRPC, RPCError
+from aiorpcx.jsonrpc import JSONRPC, JSONRPCv2, ProtocolError, RPCError
 
 from electrum import constants
 from electrum.interface import (
     DEFAULT_NAME_PROOF_PAGE_MAX_BYTES, GracefulDisconnect, Interface,
     MAX_INCOMING_MSG_SIZE, NAME_PROOF_JSONRPC_ENVELOPE_RESERVE,
     NAME_PROOF_PAGE_FEATURE, NameProofPage, NameProofPageMethodNotFound,
-    NameProofPageUnsupported, RequestCorrupted,
+    NameProofPageUnsupported, NotificationSession, RequestCorrupted,
+    ResponseSizeJSONRPCConnection,
     parse_name_proof_page_features, parse_name_value_proof,
     parse_name_value_proof_page, validate_server_version_response)
 from electrum.network import filter_version
@@ -35,6 +36,23 @@ def make_entry(height=100, raw_tx=RAW_TX):
 
 def set_page_frame_limit(interface, max_size=MAX_INCOMING_MSG_SIZE):
     interface.session.default_framer.return_value = NewlineFramer(max_size=max_size)
+
+
+def response_wire_bytes(result):
+    message = json.dumps(
+        {'jsonrpc': '2.0', 'id': 0, 'result': result},
+        ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    return len(message) + 1
+
+
+def install_page_rpc(interface, send_request):
+    interface.session.send_request = send_request
+
+    async def send_request_with_wire_bytes(method, *args, **kwargs):
+        response = await send_request(method, *args, **kwargs)
+        return response, response_wire_bytes(response)
+
+    interface.session.send_request_with_wire_bytes = send_request_with_wire_bytes
 
 
 def make_page_interface(frame_limit):
@@ -268,6 +286,7 @@ class TestNameProofPageFeatures(unittest.TestCase):
 class TestNameProofPageParser(unittest.TestCase):
 
     def parse(self, page, **kwargs):
+        kwargs.setdefault('wire_bytes', response_wire_bytes(page))
         return parse_name_value_proof_page(page, SH, cp_height=0, **kwargs)
 
     def assert_corrupted(self, page, **kwargs):
@@ -367,6 +386,87 @@ class TestNameProofPageParser(unittest.TestCase):
         with self.assertRaises(RequestCorrupted):
             self.parse(make_page(), max_bytes=1)
 
+    def test_received_frame_exact_boundary_padding_and_escapes(self):
+        page = make_page(
+            complete=False, terminal=None, next_cursor='\u00e9' * 100)
+        envelope = {'jsonrpc': '2.0', 'id': 7, 'result': page}
+        compact = json.dumps(
+            envelope, ensure_ascii=False, separators=(',', ':')).encode() + b'\n'
+        escaped = json.dumps(
+            envelope, ensure_ascii=True, separators=(',', ':')).encode() + b'\r\n'
+        self.assertGreater(len(escaped), len(compact) + 300)
+        padded = b' { "jsonrpc" : "2.0", "id" : 7, "result" : '
+        padded += json.dumps(page, ensure_ascii=True).encode()
+        padded += b' } ' + b' ' * 1000 + b'\n'
+        for label, wire in (('escapes and CRLF', escaped), ('whitespace', padded)):
+            with self.subTest(label=label):
+                response = json.loads(wire)['result']
+                parsed = self.parse(
+                    response, wire_bytes=len(wire), max_bytes=len(wire))
+                self.assertEqual(len(wire), parsed.wire_bytes)
+                self.assertLess(parsed.encoded_bytes, parsed.wire_bytes)
+                with self.assertRaisesRegex(RequestCorrupted, 'response frame'):
+                    self.parse(
+                        response, wire_bytes=len(wire), max_bytes=len(wire) - 1)
+
+
+class TestResponseFrameAccounting(unittest.IsolatedAsyncioTestCase):
+
+    async def test_malformed_frame_does_not_complete_or_charge_request(self):
+        from aiorpcx import Request
+        connection = ResponseSizeJSONRPCConnection(JSONRPCv2)
+        _message, future = connection.send_request(Request('page', []))
+        with self.assertRaises(ProtocolError) as caught:
+            connection.receive_message(b'{not-json}')
+        self.assertEqual(JSONRPC.PARSE_ERROR, caught.exception.code)
+        self.assertFalse(future.done())
+        self.assertFalse(hasattr(future, 'received_frame_bytes'))
+        connection.cancel_pending_requests()
+
+    async def test_sizes_follow_response_futures_not_frame_order(self):
+        from aiorpcx import Request
+        connection = ResponseSizeJSONRPCConnection(JSONRPCv2)
+        _message, first = connection.send_request(Request('first', []))
+        _message, second = connection.send_request(Request('second', []))
+        notification = b'{"jsonrpc":"2.0","method":"blockchain.headers.subscribe","params":[]}'
+        connection.receive_message(notification)
+        second_wire = b'{ "jsonrpc" : "2.0", "id" : 1, "result" : "second" } \r'
+        first_wire = b'{"jsonrpc":"2.0","id":0,"result":"\\u00e9"}'
+        connection.receive_message(second_wire)
+        self.assertEqual('second', second.result())
+        self.assertEqual(len(second_wire) + 1, second.received_frame_bytes)
+        self.assertFalse(first.done())
+        connection.receive_message(first_wire)
+        self.assertEqual('\u00e9', first.result())
+        self.assertEqual(len(first_wire) + 1, first.received_frame_bytes)
+        self.assertNotEqual(first.received_frame_bytes, second.received_frame_bytes)
+
+    async def test_legacy_request_shape_and_opt_in_wire_metadata(self):
+        interface = mock.Mock()
+        interface.debug = False
+        interface.network.debug = False
+        session = NotificationSession(mock.Mock(), interface=interface)
+        wires = []
+
+        async def respond(message, future, request_count):
+            request = json.loads(message)
+            wire = json.dumps({
+                'jsonrpc': '2.0', 'id': request['id'],
+                'result': {'method': request['method']},
+            }).encode() + b' '
+            wires.append(wire + b'\n')
+            session.connection.receive_message(wire)
+            return await future
+
+        session._send_concurrent = respond
+        legacy = await session.send_request('server.ping')
+        self.assertEqual({'method': 'server.ping'}, legacy)
+        result, wire_bytes = await session.send_request_with_wire_bytes(
+            'blockchain.name.get_value_proof_page', [SH, {}])
+        self.assertEqual('blockchain.name.get_value_proof_page', result['method'])
+        self.assertEqual(len(wires[1]), wire_bytes)
+        self.assertIsInstance(legacy, dict)
+
 
 class TestNameProofRequest(unittest.IsolatedAsyncioTestCase):
 
@@ -410,7 +510,7 @@ class TestNameProofRequest(unittest.IsolatedAsyncioTestCase):
                 return make_features(default_max_entries=2, hard_max_entries=2)
             return make_page()
 
-        interface.session.send_request = send_request
+        install_page_rpc(interface, send_request)
         result = await interface.name_get_value_proof_page(SH, cp_height=0)
         self.assertEqual('history_end', result.terminal)
         await interface.get_name_proof_page_features()
@@ -449,7 +549,7 @@ class TestNameProofRequest(unittest.IsolatedAsyncioTestCase):
                     page_options.append(args[0][1])
                     return make_page()
 
-                interface.session.send_request = send_request
+                install_page_rpc(interface, send_request)
                 await interface.name_get_value_proof_page(
                     SH, cp_height=0, max_bytes=caller_cap)
                 self.assertEqual(expected, page_options[0]['max_bytes'])
@@ -467,7 +567,7 @@ class TestNameProofRequest(unittest.IsolatedAsyncioTestCase):
             page_options.append(args[0][1])
             return make_page()
 
-        interface.session.send_request = send_request
+        install_page_rpc(interface, send_request)
         await interface.name_get_value_proof_page(SH, cp_height=0)
         self.assertEqual(body_allowance, page_options[0]['max_bytes'])
 
@@ -521,7 +621,7 @@ class TestNameProofRequest(unittest.IsolatedAsyncioTestCase):
                 return make_features()
             raise RPCError(JSONRPC.METHOD_NOT_FOUND, 'unknown method')
 
-        interface.session.send_request = send_request
+        install_page_rpc(interface, send_request)
         with self.assertRaises(NameProofPageMethodNotFound):
             await interface.name_get_value_proof_page(SH, cp_height=0)
         self.assertIsNone(await interface.get_name_proof_page_features())

@@ -10,7 +10,7 @@ from electrum.interface import (
 from electrum.network import Network, UntrustedServerReturnedError
 
 from .test_name_spv import make_entry as make_verified_entry, make_name_tx
-from .test_name_value_spv import SH, make_features
+from .test_name_value_spv import SH, make_features, response_wire_bytes
 
 
 def make_updates(count, *, height=100):
@@ -36,7 +36,7 @@ def make_page(updates, *, cursor=None, complete=True, terminal='history_end',
     }
     return parse_name_value_proof_page(
         response, SH, cp_height=0, cursor=cursor,
-        max_entries=max(1, len(updates)))
+        max_entries=max(1, len(updates)), wire_bytes=response_wire_bytes(response))
 
 
 class FakeInterface:
@@ -174,6 +174,33 @@ class TestNameProofPagination(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(NameProofPaginationLimit):
                 await collect_pages(make_network(interface), _deadline=deadline)
         self.assertEqual(0, interface.features_calls)
+
+    async def test_oversized_later_wire_frame_stops_before_next_request(self):
+        first = make_page(
+            make_updates(1), complete=False, terminal=None, next_cursor='second')
+        second = make_page(
+            make_updates(1, height=99), cursor='second',
+            complete=False, terminal=None, next_cursor='third')
+        third = make_page(make_updates(1, height=98), cursor='third')
+        interface = FakeInterface([first, second, third])
+        with self.assertRaisesRegex(NameProofPaginationLimit, 'byte budget'):
+            await make_network(interface).name_get_value_proof_complete(
+                SH, cp_height=0,
+                max_total_bytes=first.wire_bytes + second.wire_bytes - 1)
+        self.assertEqual(2, len(interface.calls))
+        self.assertIs(third, interface.responses[0])
+
+    async def test_wire_frame_boundary_is_charged_once(self):
+        page = make_page(make_updates(1))
+        exact = FakeInterface([page])
+        history = await make_network(exact).name_get_value_proof_complete(
+            SH, cp_height=0, max_total_bytes=page.wire_bytes)
+        self.assertEqual(1, len(history.entries))
+        under = FakeInterface([page])
+        with self.assertRaises(NameProofPaginationLimit):
+            await make_network(under).name_get_value_proof_complete(
+                SH, cp_height=0, max_total_bytes=page.wire_bytes - 1)
+        self.assertEqual(1, len(under.calls))
 
     async def test_disconnect_restarts_from_page_zero_and_discards_partial(self):
         old_interface = FakeInterface([

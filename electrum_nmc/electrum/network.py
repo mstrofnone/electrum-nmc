@@ -1318,12 +1318,14 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
 
             budget['pages'] += 1
             budget['entries'] += len(page.updates)
-            budget['bytes'] += page.encoded_bytes
+            # The exact received frame charge cannot exceed the remaining
+            # aggregate allowance; Python integers make this addition overflow-safe.
+            if page.wire_bytes > max_total_bytes - budget['bytes']:
+                raise NameProofPaginationLimit('name proof aggregate byte budget exhausted')
+            budget['bytes'] += page.wire_bytes
             pages_seen += 1
             if budget['entries'] > max_total_entries:
                 raise NameProofPaginationLimit('name proof aggregate entry budget exhausted')
-            if budget['bytes'] > max_total_bytes:
-                raise NameProofPaginationLimit('name proof aggregate byte budget exhausted')
             yield page
             if page.complete:
                 return

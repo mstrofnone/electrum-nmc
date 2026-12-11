@@ -41,9 +41,9 @@ from dataclasses import dataclass
 
 import aiorpcx
 from aiorpcx import TaskGroup
-from aiorpcx import RPCSession, Notification, NetAddress, NewlineFramer
+from aiorpcx import RPCSession, Notification, NetAddress, NewlineFramer, Request
 from aiorpcx.curio import timeout_after, TaskTimeout
-from aiorpcx.jsonrpc import JSONRPC, CodeMessageError
+from aiorpcx.jsonrpc import JSONRPC, CodeMessageError, JSONRPCConnection, JSONRPCv2
 from aiorpcx.rawsocket import RSClient
 import certifi
 
@@ -203,6 +203,7 @@ class NameProofPage:
     terminal: Optional[str]
     next_cursor: Optional[str]
     encoded_bytes: int
+    wire_bytes: int
 
 
 @dataclass(frozen=True)
@@ -349,7 +350,8 @@ def parse_name_value_proof_page(
         cursor: Optional[str] = None,
         max_entries: int = DEFAULT_NAME_PROOF_PAGE_MAX_ENTRIES,
         max_bytes: int = DEFAULT_NAME_PROOF_PAGE_MAX_BYTES,
-        max_cursor_bytes: int = MAX_NAME_PROOF_CURSOR_BYTES) -> NameProofPage:
+        max_cursor_bytes: int = MAX_NAME_PROOF_CURSOR_BYTES,
+        wire_bytes: int) -> NameProofPage:
     """Strictly parse one v1 page; cross-page rules belong to the iterator."""
     if not is_hash256_str(requested_sh):
         raise ValueError(f'{requested_sh!r} is not a scripthash')
@@ -357,6 +359,7 @@ def parse_name_value_proof_page(
     _assert_strict_integer(max_entries, positive=True)
     _assert_strict_integer(max_bytes, positive=True)
     _assert_strict_integer(max_cursor_bytes, positive=True)
+    _assert_strict_integer(wire_bytes, positive=True)
     if max_entries > 100 or max_cursor_bytes > MAX_NAME_PROOF_CURSOR_BYTES:
         raise RequestCorrupted('name proof page parser budget exceeds the client ceiling')
     if cursor is not None:
@@ -441,10 +444,39 @@ def parse_name_value_proof_page(
         raise RequestCorrupted('name proof page is not JSON serializable') from e
     if encoded_bytes > max_bytes:
         raise RequestCorrupted('name proof page exceeds the requested byte budget')
+    if wire_bytes > max_bytes:
+        raise RequestCorrupted('name proof response frame exceeds the requested byte budget')
     return NameProofPage(
         version=1, scripthash=requested_sh, cp_height=cp_height, cursor=cursor,
         snapshot=snapshot, updates=tuple(updates), complete=complete,
-        terminal=terminal, next_cursor=next_cursor, encoded_bytes=encoded_bytes)
+        terminal=terminal, next_cursor=next_cursor, encoded_bytes=encoded_bytes,
+        wire_bytes=wire_bytes)
+
+
+class ResponseSizeJSONRPCConnection(JSONRPCConnection):
+    """Attach each response's exact received frame size to its own future."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._received_frame_size = None
+
+    def receive_message(self, message):
+        # NewlineFramer returns the original unframed bytes and consumes one LF.
+        # Any CR or other whitespace remains part of message and is counted.
+        previous_size = self._received_frame_size
+        self._received_frame_size = len(message) + 1
+        try:
+            return super().receive_message(message)
+        finally:
+            self._received_frame_size = previous_size
+
+    def _receive_response(self, result, request_id):
+        pending = self._requests.get(request_id)
+        future = pending[1] if pending is not None else None
+        requests = super()._receive_response(result, request_id)
+        if future is not None and self._received_frame_size is not None:
+            future.received_frame_bytes = self._received_frame_size
+        return requests
 
 class NotificationSession(RPCSession):
 
@@ -476,24 +508,39 @@ class NotificationSession(RPCSession):
             await self.close()
 
     async def send_request(self, *args, timeout=None, **kwargs):
+        return await self._send_request(*args, timeout=timeout, **kwargs)
+
+    async def send_request_with_wire_bytes(self, *args, timeout=None, **kwargs):
+        return await self._send_request(
+            *args, timeout=timeout, _with_wire_bytes=True, **kwargs)
+
+    async def _send_request(self, method, args=(), timeout=None, _with_wire_bytes=False):
         # note: semaphores/timeouts/backpressure etc are handled by
         # aiorpcx. the timeout arg here in most cases should not be set
         msg_id = next(self._msg_counter)
-        self.maybe_log(f"<-- {args} {kwargs} (id: {msg_id})")
+        self.maybe_log(f"<-- {(method, args)} {{}} (id: {msg_id})")
         try:
             # note: RPCSession.send_request raises TaskTimeout in case of a timeout.
             # TaskTimeout is a subclass of CancelledError, which is *suppressed* in TaskGroups
+            message, future = self.connection.send_request(Request(method, args))
             response = await asyncio.wait_for(
-                super().send_request(*args, **kwargs),
-                timeout)
+                self._send_concurrent(message, future, 1), timeout)
         except (TaskTimeout, asyncio.TimeoutError) as e:
-            raise RequestTimedOut(f'request timed out: {args} (id: {msg_id})') from e
+            raise RequestTimedOut(f'request timed out: {(method, args)} (id: {msg_id})') from e
         except CodeMessageError as e:
             self.maybe_log(f"--> {repr(e)} (id: {msg_id})")
             raise
         else:
             self.maybe_log(f"--> {response} (id: {msg_id})")
+            if _with_wire_bytes:
+                wire_bytes = getattr(future, 'received_frame_bytes', None)
+                if type(wire_bytes) is not int or wire_bytes <= 0:
+                    raise RequestCorrupted('JSON-RPC response has no received frame size')
+                return response, wire_bytes
             return response
+
+    def default_connection(self):
+        return ResponseSizeJSONRPCConnection(JSONRPCv2)
 
     def set_default_timeout(self, timeout):
         self.sent_request_timeout = timeout
@@ -1389,7 +1436,7 @@ class Interface(Logger):
             'max_bytes': max_bytes,
         }
         try:
-            response = await self.session.send_request(
+            response, wire_bytes = await self.session.send_request_with_wire_bytes(
                 'blockchain.name.get_value_proof_page', [sh, options], timeout=timeout)
         except aiorpcx.jsonrpc.CodeMessageError as e:
             if cursor is None and e.code == JSONRPC.METHOD_NOT_FOUND:
@@ -1399,7 +1446,7 @@ class Interface(Logger):
         return parse_name_value_proof_page(
             response, sh, cp_height=cp_height, cursor=cursor,
             max_entries=max_entries, max_bytes=max_bytes,
-            max_cursor_bytes=max_cursor_bytes)
+            max_cursor_bytes=max_cursor_bytes, wire_bytes=wire_bytes)
 
     async def name_get_value_proof(self, sh: str, *, timeout=None) -> List[dict]:
         if not is_hash256_str(sh):
