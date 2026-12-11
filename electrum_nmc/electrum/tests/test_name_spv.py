@@ -75,6 +75,23 @@ def make_entry(tx, height, *, pos=0):
     return entry, make_header(root, height)
 
 
+def make_same_block_entries(newest, oldest, height, *, newest_pos=1):
+    oldest_pos = 1 - newest_pos
+    newest_entry = {
+        'height': height,
+        'tx': newest.serialize(),
+        'tx_merkle': {'merkle': [oldest.txid()], 'pos': newest_pos},
+    }
+    oldest_entry = {
+        'height': height,
+        'tx': oldest.serialize(),
+        'tx_merkle': {'merkle': [newest.txid()], 'pos': oldest_pos},
+    }
+    root = hash_merkle_root(
+        newest_entry['tx_merkle']['merkle'], newest.txid(), newest_pos)
+    return [newest_entry, oldest_entry], make_header(root, height)
+
+
 def verify(entries, headers, **kwargs):
     options = {'max_checkpoint': 50, 'expiration': 36_000}
     options.update(kwargs)
@@ -266,6 +283,43 @@ class TestNameProofVerification(unittest.TestCase):
                         {12_001: oldest_header, 24_000: newest_header},
                         expiration=None)
         self.assertEqual(2, len(result))
+
+
+
+class TestTransactionOrderedNameProofVerification(unittest.TestCase):
+
+    def make_chain(self, newest_pos=1):
+        oldest = make_name_tx()
+        newest = make_name_tx(
+            op=OP_NAME_UPDATE, value=b'newest', prevout=(oldest.txid(), 0))
+        entries, header = make_same_block_entries(
+            newest, oldest, 100, newest_pos=newest_pos)
+        return entries, {100: header}
+
+    def test_same_block_order_is_opt_in(self):
+        entries, headers = self.make_chain()
+        with self.assertRaisesRegex(NameProofVerificationError, 'strictly descending'):
+            verify(entries, headers)
+        verified = verify(entries, headers, transaction_ordered=True)
+        self.assertEqual([1, 0], [update.tx_pos for update in verified])
+        self.assertEqual(b'newest', verified[0].name_output.name_op['value'])
+
+    def test_wrong_same_block_order_fails_after_merkle_verification(self):
+        entries, headers = self.make_chain(newest_pos=0)
+        with self.assertRaisesRegex(NameProofVerificationError, 'transaction order'):
+            verify(entries, headers, transaction_ordered=True)
+
+    def test_unauthenticated_position_cannot_determine_order(self):
+        entries, headers = self.make_chain(newest_pos=0)
+        entries[0]['tx_merkle']['merkle'] = ['ff' * 32]
+        with self.assertRaisesRegex(NameProofVerificationError, 'not included'):
+            verify(entries, headers, transaction_ordered=True)
+
+    def test_ordered_mode_keeps_oldest_anchor_rule(self):
+        update = make_name_tx(op=OP_NAME_UPDATE)
+        entry, header = make_entry(update, 100)
+        with self.assertRaisesRegex(NameProofVerificationError, 'oldest name update'):
+            verify([entry], {100: header}, transaction_ordered=True)
 
 
 if __name__ == '__main__':
