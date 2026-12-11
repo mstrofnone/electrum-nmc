@@ -36,6 +36,8 @@ import itertools
 import logging
 import hashlib
 import functools
+import json
+from dataclasses import dataclass
 
 import aiorpcx
 from aiorpcx import TaskGroup
@@ -78,6 +80,12 @@ MAX_NAME_PROOF_ENTRIES = 36_001
 MAX_NAME_PROOF_TX_BYTES = 1_000_000
 MAX_NAME_PROOF_HEADER_BYTES = 80
 MAX_NAME_PROOF_HEADER_BRANCH = 64
+NAME_PROOF_PAGE_FEATURE = 'namecoin_name_value_proof_page'
+NAME_PROOF_PAGE_VERSION = 1
+DEFAULT_NAME_PROOF_PAGE_MAX_ENTRIES = 100
+DEFAULT_NAME_PROOF_PAGE_MAX_BYTES = 4 * 1024 * 1024
+MAX_NAME_PROOF_CURSOR_BYTES = 4 * 1024
+NAME_PROOF_PAGE_TERMINALS = {'history_end', 'expired_gap', 'checkpoint'}
 
 _KNOWN_NETWORK_PROTOCOLS = {'t', 's'}
 PREFERRED_NETWORK_PROTOCOL = 's'
@@ -175,6 +183,137 @@ def _assert_strict_integer(value: Any, *, positive: bool = False) -> int:
     return value
 
 
+@dataclass(frozen=True)
+class NameProofSnapshot:
+    height: int
+    block_hash: str
+
+
+@dataclass(frozen=True)
+class NameProofPage:
+    version: int
+    scripthash: str
+    cp_height: int
+    cursor: Optional[str]
+    snapshot: NameProofSnapshot
+    updates: Tuple[dict, ...]
+    complete: bool
+    terminal: Optional[str]
+    next_cursor: Optional[str]
+    encoded_bytes: int
+
+
+@dataclass(frozen=True)
+class NameProofHistory:
+    """A transport-complete but still Merkle/chain-unverified update history."""
+    entries: Tuple[dict, ...]
+    snapshot: NameProofSnapshot
+    terminal: str
+
+
+@dataclass(frozen=True)
+class NameProofPageFeatures:
+    version: int
+    cursor_version: int
+    default_max_entries: int
+    hard_max_entries: int
+    default_max_bytes: int
+    hard_max_bytes: int
+    max_cursor_bytes: int
+    max_scanned: int
+    max_rows: int
+
+
+def _assert_feature_integer(value: Any, field_name: str) -> int:
+    value = _assert_strict_integer(value, positive=True)
+    if value > 2**31 - 1:
+        raise RequestCorrupted(f'name proof page feature {field_name} is excessive')
+    return value
+
+
+def parse_name_proof_page_features(features: Any) -> Optional[NameProofPageFeatures]:
+    """Validate the namespaced v1 capability, preserving other feature keys."""
+    if not isinstance(features, dict):
+        raise RequestCorrupted('server.features response should be a dict')
+    if NAME_PROOF_PAGE_FEATURE not in features:
+        return None
+    fields = {
+        'version', 'cursor_version', 'default_max_entries', 'hard_max_entries',
+        'default_max_bytes', 'hard_max_bytes', 'max_cursor_bytes',
+        'max_scanned', 'max_rows',
+    }
+    capability = _assert_exact_fields(
+        features[NAME_PROOF_PAGE_FEATURE], fields, 'name proof page capability')
+    parsed = {
+        key: _assert_feature_integer(capability[key], key)
+        for key in fields - {'version', 'cursor_version'}
+    }
+    if (type(capability['version']) is not int or capability['version'] != 1
+            or type(capability['cursor_version']) is not int
+            or capability['cursor_version'] != 1):
+        raise RequestCorrupted('unsupported name proof page capability version')
+    if (parsed['hard_max_entries'] > 100
+            or parsed['default_max_entries'] > parsed['hard_max_entries']
+            or parsed['default_max_bytes'] > parsed['hard_max_bytes']):
+        raise RequestCorrupted('inconsistent name proof page capability limits')
+    return NameProofPageFeatures(version=1, cursor_version=1, **parsed)
+
+
+def _parse_name_value_proof_entry(item: Any) -> Tuple[dict, str]:
+    """Parse one bounded proof entry for both legacy and paginated envelopes."""
+    item = _assert_exact_fields(
+        item,
+        {'height', 'tx', 'tx_merkle'}
+        | ({'header'} if isinstance(item, dict) and 'header' in item else set()),
+        'name proof entry')
+    _assert_strict_integer(item['height'], positive=True)
+
+    raw_tx = item['tx']
+    if not is_hex_str(raw_tx) or not raw_tx or len(raw_tx) > 2 * MAX_NAME_PROOF_TX_BYTES:
+        raise RequestCorrupted('name proof transaction is missing, malformed, or oversized')
+    try:
+        tx = Transaction(raw_tx)
+        tx.deserialize()
+        txid = tx.txid()
+    except Exception as e:
+        raise RequestCorrupted('cannot deserialize name proof transaction') from e
+    if not is_hash256_str(txid):
+        raise RequestCorrupted('name proof transaction has no valid txid')
+
+    tx_merkle = _assert_exact_fields(item['tx_merkle'], {'merkle', 'pos'}, 'tx_merkle')
+    _assert_strict_integer(tx_merkle['pos'])
+    merkle = tx_merkle['merkle']
+    if not isinstance(merkle, list) or len(merkle) > 30:
+        raise RequestCorrupted('transaction merkle branch should be a list of at most 30 hashes')
+    for node_hash in merkle:
+        assert_hash256_str(node_hash)
+
+    if 'header' in item:
+        header_proof = _assert_exact_fields(
+            item['header'], {'header', 'branch', 'root'}, 'checkpoint header proof')
+        if (not is_hex_str(header_proof['header'])
+                or len(header_proof['header']) != 2 * MAX_NAME_PROOF_HEADER_BYTES):
+            raise RequestCorrupted('checkpoint header should be exactly 80 bytes of hex')
+        assert_hash256_str(header_proof['root'])
+        header_branch = header_proof['branch']
+        if (not isinstance(header_branch, list)
+                or len(header_branch) > MAX_NAME_PROOF_HEADER_BRANCH):
+            raise RequestCorrupted('checkpoint header branch should be a bounded list')
+        for node_hash in header_branch:
+            assert_hash256_str(node_hash)
+    return dict(item), txid
+
+
+def _name_proof_entry_txid(entry: dict) -> str:
+    """Return the already wire-validated transaction id for aggregate checks."""
+    try:
+        tx = Transaction(entry['tx'])
+        tx.deserialize()
+        return tx.txid()
+    except Exception as e:
+        raise RequestCorrupted('cannot deserialize name proof transaction') from e
+
+
 def parse_name_value_proof(response: Any, requested_sh: str) -> List[dict]:
     """Validate and copy a blockchain.name.get_value_proof response."""
     if not is_hash256_str(requested_sh):
@@ -191,53 +330,119 @@ def parse_name_value_proof(response: Any, requested_sh: str) -> List[dict]:
     txids = set()
     previous_height = None
     for item in entries:
-        item = _assert_exact_fields(
-            item, {'height', 'tx', 'tx_merkle'} | ({'header'} if isinstance(item, dict) and 'header' in item else set()),
-            'name proof entry')
-        height = _assert_strict_integer(item['height'], positive=True)
+        parsed, txid = _parse_name_value_proof_entry(item)
+        height = parsed['height']
         if previous_height is not None and height >= previous_height:
             raise RequestCorrupted('name proof heights must be unique and strictly descending')
         previous_height = height
-
-        raw_tx = item['tx']
-        if not is_hex_str(raw_tx) or not raw_tx or len(raw_tx) > 2 * MAX_NAME_PROOF_TX_BYTES:
-            raise RequestCorrupted('name proof transaction is missing, malformed, or oversized')
-        try:
-            tx = Transaction(raw_tx)
-            tx.deserialize()
-            txid = tx.txid()
-        except Exception as e:
-            raise RequestCorrupted('cannot deserialize name proof transaction') from e
-        if not is_hash256_str(txid):
-            raise RequestCorrupted('name proof transaction has no valid txid')
         if txid in txids:
             raise RequestCorrupted(f'name proof contains duplicate txid {txid}')
         txids.add(txid)
-
-        tx_merkle = _assert_exact_fields(item['tx_merkle'], {'merkle', 'pos'}, 'tx_merkle')
-        _assert_strict_integer(tx_merkle['pos'])
-        merkle = tx_merkle['merkle']
-        if not isinstance(merkle, list) or len(merkle) > 30:
-            raise RequestCorrupted('transaction merkle branch should be a list of at most 30 hashes')
-        for node_hash in merkle:
-            assert_hash256_str(node_hash)
-
-        if 'header' in item:
-            header_proof = _assert_exact_fields(
-                item['header'], {'header', 'branch', 'root'}, 'checkpoint header proof')
-            if (not is_hex_str(header_proof['header'])
-                    or len(header_proof['header']) != 2 * MAX_NAME_PROOF_HEADER_BYTES):
-                raise RequestCorrupted('checkpoint header should be exactly 80 bytes of hex')
-            assert_hash256_str(header_proof['root'])
-            header_branch = header_proof['branch']
-            if (not isinstance(header_branch, list)
-                    or len(header_branch) > MAX_NAME_PROOF_HEADER_BRANCH):
-                raise RequestCorrupted('checkpoint header branch should be a bounded list')
-            for node_hash in header_branch:
-                assert_hash256_str(node_hash)
-        result.append(dict(item))
+        result.append(parsed)
     return result
 
+
+def parse_name_value_proof_page(
+        response: Any, requested_sh: str, *, cp_height: int,
+        cursor: Optional[str] = None,
+        max_entries: int = DEFAULT_NAME_PROOF_PAGE_MAX_ENTRIES,
+        max_bytes: int = DEFAULT_NAME_PROOF_PAGE_MAX_BYTES,
+        max_cursor_bytes: int = MAX_NAME_PROOF_CURSOR_BYTES) -> NameProofPage:
+    """Strictly parse one v1 page; cross-page rules belong to the iterator."""
+    if not is_hash256_str(requested_sh):
+        raise ValueError(f'{requested_sh!r} is not a scripthash')
+    _assert_strict_integer(cp_height)
+    _assert_strict_integer(max_entries, positive=True)
+    _assert_strict_integer(max_bytes, positive=True)
+    _assert_strict_integer(max_cursor_bytes, positive=True)
+    if max_entries > 100 or max_cursor_bytes > MAX_NAME_PROOF_CURSOR_BYTES:
+        raise RequestCorrupted('name proof page parser budget exceeds the client ceiling')
+    if cursor is not None:
+        if not isinstance(cursor, str) or not cursor:
+            raise RequestCorrupted('request cursor must be null or a nonempty string')
+        if len(cursor.encode('utf-8')) > max_cursor_bytes:
+            raise RequestCorrupted('request cursor exceeds the local byte ceiling')
+    fields = {
+        'version', 'scripthash', 'cp_height', 'cursor', 'snapshot', 'updates',
+        'complete', 'terminal', 'next_cursor',
+    }
+    page = _assert_exact_fields(response, fields, 'name proof page')
+    if type(page['version']) is not int or page['version'] != NAME_PROOF_PAGE_VERSION:
+        raise RequestCorrupted('unsupported name proof page version')
+    if page['scripthash'] != requested_sh or type(page['scripthash']) is not str:
+        raise RequestCorrupted('name proof page scripthash mismatch')
+    if type(page['cp_height']) is not int or page['cp_height'] != cp_height:
+        raise RequestCorrupted('name proof page checkpoint height mismatch')
+    if page['cursor'] != cursor or (
+            page['cursor'] is not None and type(page['cursor']) is not str):
+        raise RequestCorrupted('name proof page cursor echo mismatch')
+
+    snapshot_obj = _assert_exact_fields(
+        page['snapshot'], {'height', 'block_hash'}, 'name proof snapshot')
+    snapshot_height = _assert_strict_integer(snapshot_obj['height'])
+    assert_hash256_str(snapshot_obj['block_hash'])
+    if cp_height > snapshot_height:
+        raise RequestCorrupted('checkpoint height exceeds name proof snapshot height')
+    snapshot = NameProofSnapshot(snapshot_height, snapshot_obj['block_hash'])
+
+    updates_obj = page['updates']
+    if not isinstance(updates_obj, list) or len(updates_obj) > max_entries:
+        raise RequestCorrupted('name proof page updates violate the entry budget')
+    updates = []
+    txids = set()
+    previous_height = None
+    for item in updates_obj:
+        parsed, txid = _parse_name_value_proof_entry(item)
+        height = parsed['height']
+        if height > snapshot_height:
+            raise RequestCorrupted('name proof update exceeds the snapshot height')
+        if previous_height is not None and height > previous_height:
+            raise RequestCorrupted('name proof page heights are not non-increasing')
+        previous_height = height
+        if txid in txids:
+            raise RequestCorrupted(f'name proof page contains duplicate txid {txid}')
+        txids.add(txid)
+        updates.append(parsed)
+
+    complete = page['complete']
+    terminal = page['terminal']
+    next_cursor = page['next_cursor']
+    if type(complete) is not bool:
+        raise RequestCorrupted('name proof page complete field must be boolean')
+    if terminal is not None and terminal not in NAME_PROOF_PAGE_TERMINALS:
+        raise RequestCorrupted('unknown name proof page terminal')
+    if next_cursor is not None:
+        if type(next_cursor) is not str or not next_cursor:
+            raise RequestCorrupted('next cursor must be null or a nonempty string')
+        if len(next_cursor.encode('utf-8')) > max_cursor_bytes:
+            raise RequestCorrupted('next cursor exceeds the local byte ceiling')
+    if complete:
+        if terminal not in NAME_PROOF_PAGE_TERMINALS or next_cursor is not None:
+            raise RequestCorrupted('completed name proof page has inconsistent terminal fields')
+    elif terminal is not None or next_cursor is None or not updates:
+        raise RequestCorrupted('nonfinal name proof page has inconsistent terminal fields')
+
+    if not updates:
+        valid_empty = (complete and next_cursor is None and (
+            cursor is None and terminal == 'history_end'
+            or cursor is not None and terminal == 'expired_gap'))
+        if not valid_empty:
+            raise RequestCorrupted('empty name proof page violates terminal invariants')
+    if terminal == 'checkpoint' and (
+            not updates or 'header' not in updates[-1]):
+        raise RequestCorrupted('checkpoint terminal lacks its checkpoint entry and header')
+
+    try:
+        encoded_bytes = len(json.dumps(
+            response, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+    except (TypeError, ValueError) as e:
+        raise RequestCorrupted('name proof page is not JSON serializable') from e
+    if encoded_bytes > max_bytes:
+        raise RequestCorrupted('name proof page exceeds the requested byte budget')
+    return NameProofPage(
+        version=1, scripthash=requested_sh, cp_height=cp_height, cursor=cursor,
+        snapshot=snapshot, updates=tuple(updates), complete=complete,
+        terminal=terminal, next_cursor=next_cursor, encoded_bytes=encoded_bytes)
 
 class NotificationSession(RPCSession):
 
@@ -347,6 +552,31 @@ class RequestTimedOut(GracefulDisconnect):
 
 
 class RequestCorrupted(Exception): pass
+
+
+class NameProofPaginationError(NetworkException):
+    """A paginated proof is unavailable; this never means name absence."""
+
+
+class NameProofPageUnsupported(NameProofPaginationError):
+    """The current interface generation has no usable page capability."""
+
+
+class NameProofPageMethodNotFound(NameProofPageUnsupported):
+    """A stale first-page capability was contradicted by METHOD_NOT_FOUND."""
+
+    def __init__(self, original_exception):
+        self.original_exception = original_exception
+        super().__init__('name proof page method is unavailable on this interface generation')
+
+
+class NameProofInterfaceChanged(NameProofPaginationError):
+    """The pinned interface or connection generation changed during paging."""
+
+
+class NameProofPaginationLimit(NameProofPaginationError):
+    """A local entry, page, byte, cursor, or time budget was exhausted."""
+
 
 class ErrorParsingSSLCert(Exception): pass
 class ErrorGettingSSLCertFromServer(Exception): pass

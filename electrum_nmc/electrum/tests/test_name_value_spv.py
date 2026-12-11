@@ -4,9 +4,11 @@ import unittest
 from unittest import mock
 
 from electrum import constants
-from electrum.interface import (GracefulDisconnect, Interface, RequestCorrupted,
-                                parse_name_value_proof,
-                                validate_server_version_response)
+from electrum.interface import (
+    DEFAULT_NAME_PROOF_PAGE_MAX_BYTES, GracefulDisconnect, Interface,
+    NAME_PROOF_PAGE_FEATURE, NameProofPage, RequestCorrupted,
+    parse_name_proof_page_features, parse_name_value_proof,
+    parse_name_value_proof_page, validate_server_version_response)
 from electrum.network import filter_version
 from electrum import version
 from electrum.names import name_identifier_to_scripthash
@@ -167,6 +169,184 @@ class TestNameProofTransport(unittest.TestCase):
     def test_oversized_history(self):
         with mock.patch('electrum.interface.MAX_NAME_PROOF_ENTRIES', 0):
             self.assert_corrupted({SH: [make_entry()]})
+
+
+def make_features(**overrides):
+    capability = {
+        'version': 1,
+        'cursor_version': 1,
+        'default_max_entries': 20,
+        'hard_max_entries': 100,
+        'default_max_bytes': 4_000_000,
+        'hard_max_bytes': 5_000_000,
+        'max_cursor_bytes': 2048,
+        'max_scanned': 1024,
+        'max_rows': 128,
+    }
+    capability.update(overrides)
+    return {NAME_PROOF_PAGE_FEATURE: capability}
+
+
+def make_page(*, cursor=None, updates=None, complete=True,
+              terminal='history_end', next_cursor=None):
+    if updates is None:
+        updates = [make_entry(100)]
+    return {
+        'version': 1,
+        'scripthash': SH,
+        'cp_height': 0,
+        'cursor': cursor,
+        'snapshot': {'height': 100, 'block_hash': '33' * 32},
+        'updates': updates,
+        'complete': complete,
+        'terminal': terminal,
+        'next_cursor': next_cursor,
+    }
+
+
+class TestNameProofPageFeatures(unittest.TestCase):
+
+    def test_valid_v1_capability_and_unknown_generic_features(self):
+        features = make_features()
+        features['future_extension'] = {'anything': True}
+        capability = parse_name_proof_page_features(features)
+        self.assertEqual(1, capability.version)
+        self.assertEqual(100, capability.hard_max_entries)
+        self.assertEqual(2048, capability.max_cursor_bytes)
+        self.assertIsNone(parse_name_proof_page_features({'future_extension': {}}))
+
+    def test_malformed_capabilities(self):
+        invalid = [None, [], {NAME_PROOF_PAGE_FEATURE: None}]
+        for key in ('version', 'cursor_version', 'default_max_entries',
+                    'hard_max_entries', 'default_max_bytes', 'hard_max_bytes',
+                    'max_cursor_bytes', 'max_scanned', 'max_rows'):
+            invalid.append(make_features(**{key: True}))
+            invalid.append(make_features(**{key: 0}))
+        invalid.extend([
+            make_features(version=2),
+            make_features(cursor_version=2),
+            make_features(default_max_entries=20, hard_max_entries=10),
+            make_features(default_max_bytes=20, hard_max_bytes=10),
+            make_features(hard_max_entries=101),
+            make_features(max_rows=2**31),
+        ])
+        for features in invalid:
+            with self.subTest(features=features), self.assertRaises(RequestCorrupted):
+                parse_name_proof_page_features(features)
+
+    def test_capability_fields_are_exact(self):
+        for key in ('version', 'max_rows'):
+            features = make_features()
+            del features[NAME_PROOF_PAGE_FEATURE][key]
+            with self.subTest(missing=key), self.assertRaises(RequestCorrupted):
+                parse_name_proof_page_features(features)
+        features = make_features()
+        features[NAME_PROOF_PAGE_FEATURE]['unknown'] = 1
+        with self.assertRaises(RequestCorrupted):
+            parse_name_proof_page_features(features)
+
+
+class TestNameProofPageParser(unittest.TestCase):
+
+    def parse(self, page, **kwargs):
+        return parse_name_value_proof_page(page, SH, cp_height=0, **kwargs)
+
+    def assert_corrupted(self, page, **kwargs):
+        with self.assertRaises(RequestCorrupted):
+            self.parse(page, **kwargs)
+
+    def test_valid_final_and_nonfinal_pages_are_immutable(self):
+        final = self.parse(make_page())
+        self.assertIsInstance(final, NameProofPage)
+        self.assertEqual((100,), tuple(item['height'] for item in final.updates))
+        with self.assertRaises(Exception):
+            final.terminal = 'checkpoint'
+        nonfinal = make_page(
+            updates=[make_entry(100), make_entry(100, RAW_TX_2)],
+            complete=False, terminal=None, next_cursor='next')
+        parsed = self.parse(nonfinal)
+        self.assertFalse(parsed.complete)
+        self.assertEqual('next', parsed.next_cursor)
+
+    def test_only_two_empty_page_forms_are_valid(self):
+        first_empty = make_page(updates=[])
+        self.assertEqual([], list(self.parse(first_empty).updates))
+        expiration_empty = make_page(
+            cursor='used', updates=[], terminal='expired_gap')
+        self.assertEqual([], list(self.parse(expiration_empty, cursor='used').updates))
+        invalid = [
+            make_page(updates=[], terminal='expired_gap'),
+            make_page(updates=[], terminal='checkpoint'),
+            make_page(cursor='used', updates=[]),
+            make_page(cursor='used', updates=[], terminal='checkpoint'),
+            make_page(updates=[], complete=False, terminal=None, next_cursor='next'),
+        ]
+        for page in invalid:
+            with self.subTest(page=page):
+                self.assert_corrupted(page, cursor=page['cursor'])
+
+    def test_terminal_and_cursor_invariants(self):
+        invalid = [
+            make_page(complete=0),
+            make_page(terminal='unknown'),
+            make_page(next_cursor='next'),
+            make_page(complete=False),
+            make_page(complete=False, next_cursor='next'),
+            make_page(complete=False, terminal=None, next_cursor=''),
+            make_page(complete=False, terminal=None, next_cursor=True),
+            make_page(complete=False, terminal=None, next_cursor='x' * 4097),
+        ]
+        for page in invalid:
+            with self.subTest(page=page):
+                self.assert_corrupted(page)
+        self.assert_corrupted(make_page(cursor='wrong'), cursor=None)
+        self.assert_corrupted(make_page(next_cursor='x' * 100), max_cursor_bytes=10)
+
+    def test_exact_fields_and_matching_identity(self):
+        for key, value in (
+                ('version', True), ('version', 2), ('scripthash', '00' * 32),
+                ('cp_height', 1), ('cursor', 'unexpected'),
+                ('snapshot', {'height': 100}), ('updates', None)):
+            page = make_page()
+            page[key] = value
+            with self.subTest(key=key):
+                self.assert_corrupted(page)
+        for key in list(make_page()):
+            page = make_page()
+            del page[key]
+            with self.subTest(missing=key):
+                self.assert_corrupted(page)
+        page = make_page()
+        page['extra'] = None
+        self.assert_corrupted(page)
+
+    def test_snapshot_and_update_order_bounds(self):
+        for snapshot in (
+                None, {}, {'height': True, 'block_hash': '33' * 32},
+                {'height': 100, 'block_hash': '33'},
+                {'height': 99, 'block_hash': '33' * 32},
+                {'height': 100, 'block_hash': '33' * 32, 'extra': 0}):
+            page = make_page()
+            page['snapshot'] = snapshot
+            with self.subTest(snapshot=snapshot):
+                self.assert_corrupted(page)
+        self.assert_corrupted(make_page(updates=[
+            make_entry(99), make_entry(100, RAW_TX_2)]))
+        self.assert_corrupted(make_page(updates=[
+            make_entry(100), make_entry(99)]))
+        self.assert_corrupted(make_page(updates=[
+            make_entry(100), make_entry(100, RAW_TX_2)]), max_entries=1)
+
+    def test_checkpoint_terminal_requires_checkpoint_header(self):
+        self.assert_corrupted(make_page(terminal='checkpoint'))
+        entry = make_entry(100)
+        entry['header'] = {'header': '00' * 80, 'branch': [], 'root': '00' * 32}
+        parsed = self.parse(make_page(terminal='checkpoint', updates=[entry]))
+        self.assertEqual('checkpoint', parsed.terminal)
+
+    def test_page_encoded_byte_budget(self):
+        with self.assertRaises(RequestCorrupted):
+            self.parse(make_page(), max_bytes=1)
 
 
 class TestNameProofRequest(unittest.IsolatedAsyncioTestCase):
