@@ -1,13 +1,16 @@
 import asyncio
 import copy
+import json
 import unittest
 from unittest import mock
 
+from aiorpcx import NewlineFramer
 from aiorpcx.jsonrpc import JSONRPC, RPCError
 
 from electrum import constants
 from electrum.interface import (
     DEFAULT_NAME_PROOF_PAGE_MAX_BYTES, GracefulDisconnect, Interface,
+    MAX_INCOMING_MSG_SIZE, NAME_PROOF_JSONRPC_ENVELOPE_RESERVE,
     NAME_PROOF_PAGE_FEATURE, NameProofPage, NameProofPageMethodNotFound,
     NameProofPageUnsupported, RequestCorrupted,
     parse_name_proof_page_features, parse_name_value_proof,
@@ -28,6 +31,19 @@ def make_entry(height=100, raw_tx=RAW_TX):
         'tx': raw_tx,
         'tx_merkle': {'merkle': ['00' * 32], 'pos': 0},
     }
+
+
+def set_page_frame_limit(interface, max_size=MAX_INCOMING_MSG_SIZE):
+    interface.session.default_framer.return_value = NewlineFramer(max_size=max_size)
+
+
+def make_page_interface(frame_limit):
+    interface = Interface.__new__(Interface)
+    interface.negotiated_version = '1.4.3'
+    interface.generation = 1
+    interface.session = mock.Mock()
+    set_page_frame_limit(interface, frame_limit)
+    return interface
 
 
 class TestProtocolNegotiation(unittest.TestCase):
@@ -385,6 +401,7 @@ class TestNameProofRequest(unittest.IsolatedAsyncioTestCase):
         interface.negotiated_version = '1.4.3'
         interface.generation = 3
         interface.session = mock.Mock()
+        set_page_frame_limit(interface)
         calls = []
 
         async def send_request(method, *args, **kwargs):
@@ -407,11 +424,97 @@ class TestNameProofRequest(unittest.IsolatedAsyncioTestCase):
         await interface.get_name_proof_page_features()
         self.assertEqual(2, sum(call[0] == 'server.features' for call in calls))
 
+    async def test_page_request_uses_frame_derived_result_body_allowance(self):
+        mib = 1024 * 1024
+        reserve = NAME_PROOF_JSONRPC_ENVELOPE_RESERVE
+        default = DEFAULT_NAME_PROOF_PAGE_MAX_BYTES
+        cases = (
+            ('exact default frame boundary', reserve + default, default, 8 * mib, default),
+            ('one byte below boundary', reserve + default - 1, default, 8 * mib, default - 1),
+            ('sub-4-MiB configured frame', reserve + 2 * mib, default, 8 * mib, 2 * mib),
+            ('caller cap wins', reserve + default, mib, 8 * mib, mib),
+            ('advertised cap wins', reserve + default, default, mib, mib),
+            ('zero means unlimited framer', 0, default, 8 * mib, default),
+        )
+        for label, frame_limit, caller_cap, advertised_cap, expected in cases:
+            with self.subTest(label=label):
+                interface = make_page_interface(frame_limit)
+                page_options = []
+
+                async def send_request(method, *args, **kwargs):
+                    if method == 'server.features':
+                        return make_features(
+                            default_max_bytes=min(4_000_000, advertised_cap),
+                            hard_max_bytes=advertised_cap)
+                    page_options.append(args[0][1])
+                    return make_page()
+
+                interface.session.send_request = send_request
+                await interface.name_get_value_proof_page(
+                    SH, cp_height=0, max_bytes=caller_cap)
+                self.assertEqual(expected, page_options[0]['max_bytes'])
+
+    async def test_page_frame_reserve_covers_exact_jsonrpc_envelope_boundary(self):
+        reserve = NAME_PROOF_JSONRPC_ENVELOPE_RESERVE
+        frame_limit = 64 * 1024
+        body_allowance = frame_limit - reserve
+        interface = make_page_interface(frame_limit)
+        page_options = []
+
+        async def send_request(method, *args, **kwargs):
+            if method == 'server.features':
+                return make_features()
+            page_options.append(args[0][1])
+            return make_page()
+
+        interface.session.send_request = send_request
+        await interface.name_get_value_proof_page(SH, cp_height=0)
+        self.assertEqual(body_allowance, page_options[0]['max_bytes'])
+
+        encode = lambda value: json.dumps(
+            value, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        base_size = len(encode({'padding': ''}))
+        result = {'padding': 'x' * (body_allowance - base_size)}
+        self.assertEqual(body_allowance, len(encode(result)))
+        envelope = encode({'jsonrpc': '2.0', 'id': 1, 'result': result})
+        envelope_overhead = len(envelope) - body_allowance + 1  # newline
+        self.assertLessEqual(envelope_overhead, reserve)
+
+        # Consume the entire conservative reserve with legal JSON whitespace.
+        # The resulting wire frame lands exactly on the configured boundary.
+        wire = envelope + b' ' * (frame_limit - len(envelope) - 1) + b'\n'
+        self.assertEqual(frame_limit, len(wire))
+        framer = NewlineFramer(max_size=frame_limit)
+        framer.received_bytes(wire[:-1])
+        framer.received_bytes(b'\n')
+        message = await framer.receive_message()
+        self.assertEqual(frame_limit - 1, len(message))
+        self.assertEqual(result, json.loads(message)['result'])
+
+        # Independently confirm the configured framer rejects an unframed
+        # message one byte beyond max_size; do not alter framer behavior here.
+        oversized = NewlineFramer(max_size=frame_limit)
+        oversized.received_bytes(b' ' * (frame_limit + 1))
+        with self.assertRaises(MemoryError):
+            await oversized.receive_message()
+
+    async def test_page_request_rejects_frame_limits_at_or_below_reserve(self):
+        reserve = NAME_PROOF_JSONRPC_ENVELOPE_RESERVE
+        for frame_limit in (-1, 1, reserve - 1, reserve):
+            with self.subTest(frame_limit=frame_limit):
+                interface = make_page_interface(frame_limit)
+                interface.session.send_request = mock.AsyncMock(
+                    return_value=make_features())
+                with self.assertRaisesRegex(ValueError, 'NewlineFramer'):
+                    await interface.name_get_value_proof_page(SH, cp_height=0)
+                interface.session.send_request.assert_not_awaited()
+
     async def test_only_first_page_method_not_found_marks_generation_unsupported(self):
         interface = Interface.__new__(Interface)
         interface.negotiated_version = '1.4.3'
         interface.generation = 7
         interface.session = mock.Mock()
+        set_page_frame_limit(interface)
 
         async def send_request(method, *args, **kwargs):
             if method == 'server.features':
@@ -431,6 +534,7 @@ class TestNameProofRequest(unittest.IsolatedAsyncioTestCase):
         interface = Interface.__new__(Interface)
         interface.negotiated_version = '1.4.3'
         interface.session = mock.Mock()
+        set_page_frame_limit(interface)
         interface.session.send_request = mock.AsyncMock(return_value={})
         with self.assertRaises(NameProofPageUnsupported):
             await interface.name_get_value_proof_page(SH, cp_height=0)

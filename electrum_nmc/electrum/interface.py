@@ -85,6 +85,8 @@ NAME_PROOF_PAGE_VERSION = 1
 DEFAULT_NAME_PROOF_PAGE_MAX_ENTRIES = 100
 DEFAULT_NAME_PROOF_PAGE_MAX_BYTES = 4 * 1024 * 1024
 MAX_NAME_PROOF_CURSOR_BYTES = 4 * 1024
+# Matches the server reserve and covers the JSON-RPC envelope plus newline.
+NAME_PROOF_JSONRPC_ENVELOPE_RESERVE = 1024
 NAME_PROOF_PAGE_TERMINALS = {'history_end', 'expired_gap', 'checkpoint'}
 
 _KNOWN_NETWORK_PROTOCOLS = {'t', 's'}
@@ -1334,6 +1336,21 @@ class Interface(Logger):
         generation = getattr(self, 'generation', 0)
         self._name_proof_page_unsupported_generation = generation
 
+    def _name_proof_result_body_allowance(self) -> Optional[int]:
+        """Return the finite frame-derived result budget, or None if unlimited."""
+        frame_limit = self.session.default_framer().max_size
+        if type(frame_limit) is not int or frame_limit < 0:
+            raise ValueError('incoming NewlineFramer limit must be a non-negative integer')
+        # NewlineFramer defines zero as unlimited.  Finite frames must also
+        # leave room for the JSON-RPC response envelope and trailing newline.
+        if frame_limit == 0:
+            return None
+        if frame_limit <= NAME_PROOF_JSONRPC_ENVELOPE_RESERVE:
+            raise ValueError(
+                'incoming NewlineFramer limit is too small for the '
+                f'{NAME_PROOF_JSONRPC_ENVELOPE_RESERVE}-byte JSON-RPC reserve')
+        return frame_limit - NAME_PROOF_JSONRPC_ENVELOPE_RESERVE
+
     async def name_get_value_proof_page(
             self, sh: str, *, cp_height: int, cursor: Optional[str] = None,
             max_entries: int = DEFAULT_NAME_PROOF_PAGE_MAX_ENTRIES,
@@ -1353,12 +1370,15 @@ class Interface(Logger):
             raise ValueError('max_bytes must be a positive integer')
         if cursor is not None and (type(cursor) is not str or not cursor):
             raise ValueError('cursor must be null or a nonempty string')
+        result_body_allowance = self._name_proof_result_body_allowance()
         features = await self.get_name_proof_page_features()
         if features is None:
             raise NameProofPageUnsupported(
                 'server has no name proof page capability for this generation')
         max_entries = min(max_entries, features.hard_max_entries)
-        max_bytes = min(max_bytes, features.hard_max_bytes, MAX_INCOMING_MSG_SIZE)
+        max_bytes = min(max_bytes, features.hard_max_bytes)
+        if result_body_allowance is not None:
+            max_bytes = min(max_bytes, result_body_allowance)
         max_cursor_bytes = min(MAX_NAME_PROOF_CURSOR_BYTES, features.max_cursor_bytes)
         if cursor is not None and len(cursor.encode('utf-8')) > max_cursor_bytes:
             raise ValueError('cursor exceeds the advertised/local byte ceiling')
