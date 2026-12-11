@@ -1233,6 +1233,9 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
 
         Pages are not SPV-verified.  Disconnects/snapshot errors abort this
         iterator; only the private aggregate may restart from page zero once.
+        Early callers should ``aclose()`` the iterator.  Caller cancellation is
+        propagated unchanged and no request task is left running.  Neither an
+        early close nor an error establishes an oldest anchor or name absence.
         """
         if cp_height is None:
             cp_height = constants.net.max_checkpoint()
