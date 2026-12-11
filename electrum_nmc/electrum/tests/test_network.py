@@ -117,6 +117,58 @@ class TestNetwork(ElectrumTestCase):
         self.assertEqual(self.interface.q.qsize(), 0)
 
 
+class TestNameProofPaginationContract(unittest.IsolatedAsyncioTestCase):
+
+    @classmethod
+    def tearDownClass(cls):
+        super().tearDownClass()
+        asyncio.set_event_loop(asyncio.new_event_loop())
+
+    async def test_page_errors_do_not_switch_interfaces(self):
+        from aiorpcx.jsonrpc import JSONRPC, RPCError
+        from electrum.network import UntrustedServerReturnedError
+        from .test_name_proof_pagination import (
+            FakeInterface, make_network, make_page, make_updates)
+        from .test_name_value_spv import SH
+
+        interface = FakeInterface([
+            make_page(make_updates(1), complete=False, terminal=None, next_cursor='n'),
+            RPCError(JSONRPC.INVALID_ARGS, 'bad request'),
+        ])
+        replacement = FakeInterface([make_page(make_updates(1))])
+        network = make_network(interface)
+        with self.assertRaises(UntrustedServerReturnedError):
+            await network.name_get_value_proof_complete(SH, cp_height=0)
+        self.assertIs(interface, network.interface)
+        self.assertEqual([], replacement.calls)
+
+    async def test_cancelling_page_request_leaves_no_tasks(self):
+        from electrum.interface import RequestTimedOut
+        from .test_name_proof_pagination import (
+            FakeInterface, make_network)
+        from .test_name_value_spv import SH
+
+        cancelled = asyncio.Event()
+
+        async def block_page():
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        interface = FakeInterface([block_page])
+        network = make_network(interface)
+        with self.assertRaises(RequestTimedOut):
+            await network.name_get_value_proof_complete(
+                SH, cp_height=0, page_timeout=0.001)
+        self.assertTrue(cancelled.is_set())
+        remaining = [
+            task for task in asyncio.all_tasks()
+            if task is not asyncio.current_task() and not task.done()
+        ]
+        self.assertEqual([], remaining)
+
+
 if __name__=="__main__":
     constants.set_regtest()
     unittest.main()

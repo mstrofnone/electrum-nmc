@@ -578,6 +578,13 @@ class NameProofPaginationLimit(NameProofPaginationError):
     """A local entry, page, byte, cursor, or time budget was exhausted."""
 
 
+class NameProofSnapshotChanged(NameProofPaginationError):
+    """The server requested a page-zero retry for an unstable/reorged snapshot."""
+
+    def __init__(self, original_exception):
+        self.original_exception = original_exception
+        super().__init__('name proof snapshot changed or became unstable')
+
 class ErrorParsingSSLCert(Exception): pass
 class ErrorGettingSSLCertFromServer(Exception): pass
 class ErrorSSLCertFingerprintMismatch(Exception): pass
