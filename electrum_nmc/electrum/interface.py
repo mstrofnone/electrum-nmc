@@ -701,6 +701,11 @@ class Interface(Logger):
         self.session = None  # type: Optional[NotificationSession]
         self.negotiated_version = None  # type: Optional[str]
         self._ipaddr_bucket = None
+        self.generation = 0
+        self.server_features = None
+        self._name_proof_page_features = None
+        self._features_generation = None
+        self._name_proof_page_unsupported_generation = None
 
         # Latest block header and corresponding height, as claimed by the server.
         # Note that these values are updated before they are verified.
@@ -1000,6 +1005,10 @@ class Interface(Logger):
             except aiorpcx.jsonrpc.RPCError as e:
                 raise GracefulDisconnect(e)  # probably 'unsupported protocol version'
             self.negotiated_version = validate_server_version_response(ver)
+            self.generation += 1
+            self.server_features = None
+            self._name_proof_page_features = None
+            self._features_generation = None
             if exit_early:
                 return
             if not self.network.check_interface_against_healthy_spread_of_connected_servers(self):
@@ -1299,6 +1308,71 @@ class Interface(Logger):
         if tx.txid() != tx_hash:
             raise RequestCorrupted(f"received tx does not match expected txid {tx_hash} (got {tx.txid()})")
         return raw
+
+    async def get_name_proof_page_features(self) -> Optional[NameProofPageFeatures]:
+        """Fetch and cache server.features only for this connection generation."""
+        generation = getattr(self, 'generation', 0)
+        if getattr(self, '_features_generation', None) != generation:
+            features = await self.session.send_request('server.features')
+            capability = parse_name_proof_page_features(features)
+            # Preserve unknown generic keys; only our extension is interpreted.
+            self.server_features = dict(features)
+            self._name_proof_page_features = capability
+            self._features_generation = generation
+        if getattr(self, '_name_proof_page_unsupported_generation', None) == generation:
+            return None
+        return self._name_proof_page_features
+
+    def _mark_name_proof_page_unsupported(self) -> None:
+        generation = getattr(self, 'generation', 0)
+        self._name_proof_page_unsupported_generation = generation
+
+    async def name_get_value_proof_page(
+            self, sh: str, *, cp_height: int, cursor: Optional[str] = None,
+            max_entries: int = DEFAULT_NAME_PROOF_PAGE_MAX_ENTRIES,
+            max_bytes: int = DEFAULT_NAME_PROOF_PAGE_MAX_BYTES,
+            timeout=None) -> NameProofPage:
+        """Fetch one page on this exact Interface; never apply Network retry."""
+        if not is_hash256_str(sh):
+            raise ValueError(f'{sh!r} is not a scripthash')
+        if (self.negotiated_version is None
+                or util.versiontuple(self.negotiated_version) < util.versiontuple('1.4.3')):
+            raise RuntimeError('name proof pages require negotiated protocol 1.4.3')
+        if type(cp_height) is not int or cp_height < 0:
+            raise ValueError('cp_height must be a non-negative integer')
+        if type(max_entries) is not int or not 1 <= max_entries <= 100:
+            raise ValueError('max_entries must be in [1, 100]')
+        if type(max_bytes) is not int or max_bytes <= 0:
+            raise ValueError('max_bytes must be a positive integer')
+        if cursor is not None and (type(cursor) is not str or not cursor):
+            raise ValueError('cursor must be null or a nonempty string')
+        features = await self.get_name_proof_page_features()
+        if features is None:
+            raise NameProofPageUnsupported(
+                'server has no name proof page capability for this generation')
+        max_entries = min(max_entries, features.hard_max_entries)
+        max_bytes = min(max_bytes, features.hard_max_bytes, MAX_INCOMING_MSG_SIZE)
+        max_cursor_bytes = min(MAX_NAME_PROOF_CURSOR_BYTES, features.max_cursor_bytes)
+        if cursor is not None and len(cursor.encode('utf-8')) > max_cursor_bytes:
+            raise ValueError('cursor exceeds the advertised/local byte ceiling')
+        options = {
+            'cp_height': cp_height,
+            'cursor': cursor,
+            'max_entries': max_entries,
+            'max_bytes': max_bytes,
+        }
+        try:
+            response = await self.session.send_request(
+                'blockchain.name.get_value_proof_page', [sh, options], timeout=timeout)
+        except aiorpcx.jsonrpc.CodeMessageError as e:
+            if cursor is None and e.code == JSONRPC.METHOD_NOT_FOUND:
+                self._mark_name_proof_page_unsupported()
+                raise NameProofPageMethodNotFound(e) from e
+            raise
+        return parse_name_value_proof_page(
+            response, sh, cp_height=cp_height, cursor=cursor,
+            max_entries=max_entries, max_bytes=max_bytes,
+            max_cursor_bytes=max_cursor_bytes)
 
     async def name_get_value_proof(self, sh: str, *, timeout=None) -> List[dict]:
         if not is_hash256_str(sh):

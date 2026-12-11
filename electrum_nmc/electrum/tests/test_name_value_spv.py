@@ -3,10 +3,13 @@ import copy
 import unittest
 from unittest import mock
 
+from aiorpcx.jsonrpc import JSONRPC, RPCError
+
 from electrum import constants
 from electrum.interface import (
     DEFAULT_NAME_PROOF_PAGE_MAX_BYTES, GracefulDisconnect, Interface,
-    NAME_PROOF_PAGE_FEATURE, NameProofPage, RequestCorrupted,
+    NAME_PROOF_PAGE_FEATURE, NameProofPage, NameProofPageMethodNotFound,
+    NameProofPageUnsupported, RequestCorrupted,
     parse_name_proof_page_features, parse_name_value_proof,
     parse_name_value_proof_page, validate_server_version_response)
 from electrum.network import filter_version
@@ -376,6 +379,61 @@ class TestNameProofRequest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await interface.name_get_value_proof(SH)
         interface.session.send_request.assert_not_awaited()
+
+    async def test_page_request_caps_budgets_and_caches_features_per_generation(self):
+        interface = Interface.__new__(Interface)
+        interface.negotiated_version = '1.4.3'
+        interface.generation = 3
+        interface.session = mock.Mock()
+        calls = []
+
+        async def send_request(method, *args, **kwargs):
+            calls.append((method, args, kwargs))
+            if method == 'server.features':
+                return make_features(default_max_entries=2, hard_max_entries=2)
+            return make_page()
+
+        interface.session.send_request = send_request
+        result = await interface.name_get_value_proof_page(SH, cp_height=0)
+        self.assertEqual('history_end', result.terminal)
+        await interface.get_name_proof_page_features()
+        self.assertEqual(1, sum(call[0] == 'server.features' for call in calls))
+        page_call = next(call for call in calls if call[0].endswith('proof_page'))
+        self.assertEqual([SH, {
+            'cp_height': 0, 'cursor': None, 'max_entries': 2,
+            'max_bytes': DEFAULT_NAME_PROOF_PAGE_MAX_BYTES,
+        }], page_call[1][0])
+        interface.generation += 1
+        await interface.get_name_proof_page_features()
+        self.assertEqual(2, sum(call[0] == 'server.features' for call in calls))
+
+    async def test_only_first_page_method_not_found_marks_generation_unsupported(self):
+        interface = Interface.__new__(Interface)
+        interface.negotiated_version = '1.4.3'
+        interface.generation = 7
+        interface.session = mock.Mock()
+
+        async def send_request(method, *args, **kwargs):
+            if method == 'server.features':
+                return make_features()
+            raise RPCError(JSONRPC.METHOD_NOT_FOUND, 'unknown method')
+
+        interface.session.send_request = send_request
+        with self.assertRaises(NameProofPageMethodNotFound):
+            await interface.name_get_value_proof_page(SH, cp_height=0)
+        self.assertIsNone(await interface.get_name_proof_page_features())
+        interface._name_proof_page_unsupported_generation = None
+        with self.assertRaises(RPCError):
+            await interface.name_get_value_proof_page(SH, cp_height=0, cursor='next')
+        self.assertIsNone(interface._name_proof_page_unsupported_generation)
+
+    async def test_missing_page_capability_is_explicit(self):
+        interface = Interface.__new__(Interface)
+        interface.negotiated_version = '1.4.3'
+        interface.session = mock.Mock()
+        interface.session.send_request = mock.AsyncMock(return_value={})
+        with self.assertRaises(NameProofPageUnsupported):
+            await interface.name_get_value_proof_page(SH, cp_height=0)
 
     async def test_checkpoint_chunk_accepts_full_auxpow_serialization(self):
         # ElectrumX 1.4.3 can return full AuxPoW headers even with a nonzero
