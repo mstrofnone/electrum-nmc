@@ -5,6 +5,7 @@ from unittest import mock
 from aiorpcx.jsonrpc import JSONRPC, RPCError
 
 from electrum.interface import (
+    DEFAULT_NAME_PROOF_PAGE_MAX_BYTES, NAME_PROOF_JSONRPC_ENVELOPE_RESERVE,
     NameProofInterfaceChanged, NameProofPaginationLimit, NameProofSnapshotChanged,
     RequestCorrupted, RequestTimedOut, parse_name_proof_page_features,
     parse_name_value_proof_page)
@@ -38,7 +39,9 @@ def make_page(updates, *, cursor=None, complete=True, terminal='history_end',
     }
     return parse_name_value_proof_page(
         response, SH, cp_height=0, cursor=cursor,
-        max_entries=max(1, len(updates)), wire_bytes=response_wire_bytes(response))
+        max_entries=max(1, len(updates)), wire_bytes=response_wire_bytes(response),
+        max_wire_bytes=(DEFAULT_NAME_PROOF_PAGE_MAX_BYTES
+                        + NAME_PROOF_JSONRPC_ENVELOPE_RESERVE))
 
 
 class FakeInterface:

@@ -351,8 +351,8 @@ def parse_name_value_proof_page(
         max_entries: int = DEFAULT_NAME_PROOF_PAGE_MAX_ENTRIES,
         max_bytes: int = DEFAULT_NAME_PROOF_PAGE_MAX_BYTES,
         max_cursor_bytes: int = MAX_NAME_PROOF_CURSOR_BYTES,
-        wire_bytes: int) -> NameProofPage:
-    """Strictly parse one v1 page; cross-page rules belong to the iterator."""
+        wire_bytes: int, max_wire_bytes: int) -> NameProofPage:
+    """Parse one page with distinct result-body and received-wire allowances."""
     if not is_hash256_str(requested_sh):
         raise ValueError(f'{requested_sh!r} is not a scripthash')
     _assert_strict_integer(cp_height)
@@ -360,6 +360,7 @@ def parse_name_value_proof_page(
     _assert_strict_integer(max_bytes, positive=True)
     _assert_strict_integer(max_cursor_bytes, positive=True)
     _assert_strict_integer(wire_bytes, positive=True)
+    _assert_strict_integer(max_wire_bytes, positive=True)
     if max_entries > 100 or max_cursor_bytes > MAX_NAME_PROOF_CURSOR_BYTES:
         raise RequestCorrupted('name proof page parser budget exceeds the client ceiling')
     if cursor is not None:
@@ -444,8 +445,8 @@ def parse_name_value_proof_page(
         raise RequestCorrupted('name proof page is not JSON serializable') from e
     if encoded_bytes > max_bytes:
         raise RequestCorrupted('name proof page exceeds the requested byte budget')
-    if wire_bytes > max_bytes:
-        raise RequestCorrupted('name proof response frame exceeds the requested byte budget')
+    if wire_bytes > max_wire_bytes:
+        raise RequestCorrupted('name proof response frame exceeds the received-wire allowance')
     return NameProofPage(
         version=1, scripthash=requested_sh, cp_height=cp_height, cursor=cursor,
         snapshot=snapshot, updates=tuple(updates), complete=complete,
@@ -1398,6 +1399,16 @@ class Interface(Logger):
                 f'{NAME_PROOF_JSONRPC_ENVELOPE_RESERVE}-byte JSON-RPC reserve')
         return frame_limit - NAME_PROOF_JSONRPC_ENVELOPE_RESERVE
 
+    def _name_proof_wire_allowance(self, result_max_bytes: int) -> int:
+        """Return the separately bounded allowance for the complete received frame."""
+        wire_allowance = result_max_bytes + NAME_PROOF_JSONRPC_ENVELOPE_RESERVE
+        frame_limit = self.session.default_framer().max_size
+        if type(frame_limit) is not int or frame_limit < 0:
+            raise ValueError('incoming NewlineFramer limit must be a non-negative integer')
+        if frame_limit:
+            wire_allowance = min(wire_allowance, frame_limit)
+        return wire_allowance
+
     async def name_get_value_proof_page(
             self, sh: str, *, cp_height: int, cursor: Optional[str] = None,
             max_entries: int = DEFAULT_NAME_PROOF_PAGE_MAX_ENTRIES,
@@ -1426,6 +1437,7 @@ class Interface(Logger):
         max_bytes = min(max_bytes, features.hard_max_bytes)
         if result_body_allowance is not None:
             max_bytes = min(max_bytes, result_body_allowance)
+        max_wire_bytes = self._name_proof_wire_allowance(max_bytes)
         max_cursor_bytes = min(MAX_NAME_PROOF_CURSOR_BYTES, features.max_cursor_bytes)
         if cursor is not None and len(cursor.encode('utf-8')) > max_cursor_bytes:
             raise ValueError('cursor exceeds the advertised/local byte ceiling')
@@ -1446,7 +1458,8 @@ class Interface(Logger):
         return parse_name_value_proof_page(
             response, sh, cp_height=cp_height, cursor=cursor,
             max_entries=max_entries, max_bytes=max_bytes,
-            max_cursor_bytes=max_cursor_bytes, wire_bytes=wire_bytes)
+            max_cursor_bytes=max_cursor_bytes, wire_bytes=wire_bytes,
+            max_wire_bytes=max_wire_bytes)
 
     async def name_get_value_proof(self, sh: str, *, timeout=None) -> List[dict]:
         if not is_hash256_str(sh):

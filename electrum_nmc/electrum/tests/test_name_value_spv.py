@@ -39,10 +39,15 @@ def set_page_frame_limit(interface, max_size=MAX_INCOMING_MSG_SIZE):
 
 
 def response_wire_bytes(result):
-    message = json.dumps(
+    message = compact_json_bytes(
         {'jsonrpc': '2.0', 'id': 0, 'result': result},
-        ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        )
     return len(message) + 1
+
+
+def compact_json_bytes(value):
+    return json.dumps(
+        value, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
 
 
 def install_page_rpc(interface, send_request):
@@ -241,6 +246,55 @@ def make_page(*, cursor=None, updates=None, complete=True,
     }
 
 
+def make_exact_body_page(padding=512, **kwargs):
+    kwargs.update(complete=False, terminal=None)
+    page = make_page(next_cursor='', **kwargs)
+    base_size = len(compact_json_bytes(page))
+    page['next_cursor'] = 'x' * padding
+    max_bytes = base_size + padding
+    assert len(compact_json_bytes(page)) == max_bytes
+    return page, max_bytes
+
+
+def make_real_frame_interface(frame_limit):
+    interface = Interface.__new__(Interface)
+    interface.negotiated_version = '1.4.3'
+    interface.generation = 1
+    interface.debug = False
+    interface.network = mock.Mock()
+    interface.network.debug = False
+    interface.got_disconnected = asyncio.Event()
+    interface.session = NotificationSession(mock.Mock(), interface=interface)
+    framer = NewlineFramer(max_size=frame_limit)
+    interface.session.default_framer = mock.Mock(return_value=framer)
+    return interface, framer
+
+
+def install_real_frame_responses(interface, framer, responses):
+    wires = []
+    page_calls = []
+
+    async def respond(message, future, request_count):
+        request = json.loads(message)
+        if request['method'] == 'server.features':
+            result, padding = make_features(), 0
+        else:
+            result, padding = responses.pop(0)
+            page_calls.append(request['params'])
+        unframed = compact_json_bytes({
+            'jsonrpc': '2.0', 'id': request['id'], 'result': result,
+        }) + b' ' * padding
+        wire = unframed + b'\n'
+        wires.append(wire)
+        framer.received_bytes(wire)
+        received = await framer.receive_message()
+        interface.session.connection.receive_message(received)
+        return await future
+
+    interface.session._send_concurrent = respond
+    return wires, page_calls
+
+
 class TestNameProofPageFeatures(unittest.TestCase):
 
     def test_valid_v1_capability_and_unknown_generic_features(self):
@@ -287,6 +341,10 @@ class TestNameProofPageParser(unittest.TestCase):
 
     def parse(self, page, **kwargs):
         kwargs.setdefault('wire_bytes', response_wire_bytes(page))
+        kwargs.setdefault(
+            'max_wire_bytes',
+            kwargs.get('max_bytes', DEFAULT_NAME_PROOF_PAGE_MAX_BYTES)
+            + NAME_PROOF_JSONRPC_ENVELOPE_RESERVE)
         return parse_name_value_proof_page(page, SH, cp_height=0, **kwargs)
 
     def assert_corrupted(self, page, **kwargs):
@@ -386,6 +444,15 @@ class TestNameProofPageParser(unittest.TestCase):
         with self.assertRaises(RequestCorrupted):
             self.parse(make_page(), max_bytes=1)
 
+    def test_direct_parser_allows_explicit_one_byte_wire_overhead(self):
+        page = make_page()
+        body_bytes = len(compact_json_bytes(page))
+        parsed = self.parse(
+            page, max_bytes=body_bytes, wire_bytes=body_bytes + 1,
+            max_wire_bytes=body_bytes + 1)
+        self.assertEqual(body_bytes, parsed.encoded_bytes)
+        self.assertEqual(body_bytes + 1, parsed.wire_bytes)
+
     def test_received_frame_exact_boundary_padding_and_escapes(self):
         page = make_page(
             complete=False, terminal=None, next_cursor='\u00e9' * 100)
@@ -402,12 +469,12 @@ class TestNameProofPageParser(unittest.TestCase):
             with self.subTest(label=label):
                 response = json.loads(wire)['result']
                 parsed = self.parse(
-                    response, wire_bytes=len(wire), max_bytes=len(wire))
+                    response, wire_bytes=len(wire), max_wire_bytes=len(wire))
                 self.assertEqual(len(wire), parsed.wire_bytes)
                 self.assertLess(parsed.encoded_bytes, parsed.wire_bytes)
                 with self.assertRaisesRegex(RequestCorrupted, 'response frame'):
                     self.parse(
-                        response, wire_bytes=len(wire), max_bytes=len(wire) - 1)
+                        response, wire_bytes=len(wire), max_wire_bytes=len(wire) - 1)
 
 
 class TestResponseFrameAccounting(unittest.IsolatedAsyncioTestCase):
@@ -440,6 +507,24 @@ class TestResponseFrameAccounting(unittest.IsolatedAsyncioTestCase):
         self.assertEqual('\u00e9', first.result())
         self.assertEqual(len(first_wire) + 1, first.received_frame_bytes)
         self.assertNotEqual(first.received_frame_bytes, second.received_frame_bytes)
+
+    async def test_oversized_framer_message_never_completes_or_charges_future(self):
+        from aiorpcx import Request
+        page, _max_bytes = make_exact_body_page()
+        envelope = {'jsonrpc': '2.0', 'id': 0, 'result': page}
+        frame_limit = response_wire_bytes(page)
+        unframed = compact_json_bytes(envelope)
+        unframed += b' ' * (frame_limit + 1 - len(unframed))
+        self.assertEqual(frame_limit + 1, len(unframed))
+        framer = NewlineFramer(max_size=frame_limit)
+        connection = ResponseSizeJSONRPCConnection(JSONRPCv2)
+        _message, future = connection.send_request(Request('page', []))
+        framer.received_bytes(unframed)
+        with self.assertRaises(MemoryError):
+            await framer.receive_message()
+        self.assertFalse(future.done())
+        self.assertFalse(hasattr(future, 'received_frame_bytes'))
+        connection.cancel_pending_requests()
 
     async def test_legacy_request_shape_and_opt_in_wire_metadata(self):
         interface = mock.Mock()
@@ -597,6 +682,80 @@ class TestNameProofRequest(unittest.IsolatedAsyncioTestCase):
         oversized.received_bytes(b' ' * (frame_limit + 1))
         with self.assertRaises(MemoryError):
             await oversized.receive_message()
+
+    async def test_exact_result_body_compact_and_padded_frames_end_to_end(self):
+        reserve = NAME_PROOF_JSONRPC_ENVELOPE_RESERVE
+        for pad_to_frame_boundary in (False, True):
+            with self.subTest(pad_to_frame_boundary=pad_to_frame_boundary):
+                page, max_bytes = make_exact_body_page()
+                frame_limit = max_bytes + reserve
+                interface, framer = make_real_frame_interface(frame_limit)
+                padding = (
+                    frame_limit - response_wire_bytes(page)
+                    if pad_to_frame_boundary else 0)
+                responses = [(page, padding)]
+                wires, page_calls = install_real_frame_responses(
+                    interface, framer, responses)
+                parsed = await interface.name_get_value_proof_page(
+                    SH, cp_height=0, max_bytes=max_bytes)
+                self.assertEqual(max_bytes, parsed.encoded_bytes)
+                self.assertGreater(parsed.wire_bytes, max_bytes)
+                self.assertEqual(len(wires[1]), parsed.wire_bytes)
+                self.assertEqual(max_bytes, page_calls[0][1]['max_bytes'])
+                if pad_to_frame_boundary:
+                    self.assertEqual(frame_limit, parsed.wire_bytes)
+
+    async def test_wire_allowance_is_bounded_with_finite_and_unlimited_framers(self):
+        reserve = NAME_PROOF_JSONRPC_ENVELOPE_RESERVE
+        for mode in ('finite_over', 'unlimited_exact', 'unlimited_over'):
+            with self.subTest(mode=mode):
+                page, max_bytes = make_exact_body_page()
+                allowance = max_bytes + reserve
+                frame_limit = allowance + 1 if mode == 'finite_over' else 0
+                target_size = allowance + 1 if mode.endswith('over') else allowance
+                interface, framer = make_real_frame_interface(frame_limit)
+                responses = [(page, target_size - response_wire_bytes(page))]
+                wires, page_calls = install_real_frame_responses(
+                    interface, framer, responses)
+                request = interface.name_get_value_proof_page(
+                    SH, cp_height=0, max_bytes=max_bytes)
+                if mode.endswith('over'):
+                    with self.assertRaisesRegex(
+                            RequestCorrupted, 'received-wire allowance'):
+                        await request
+                else:
+                    parsed = await request
+                    self.assertEqual(allowance, parsed.wire_bytes)
+                self.assertEqual(target_size, len(wires[1]))
+                self.assertEqual(max_bytes, page_calls[0][1]['max_bytes'])
+
+    async def test_oversized_later_page_stops_before_next_request(self):
+        from electrum.network import Network
+        first = make_page(complete=False, terminal=None, next_cursor='second')
+        second, max_bytes = make_exact_body_page(
+            cursor='second', updates=[make_entry(99, RAW_TX_2)])
+        third = make_page(
+            cursor=second['next_cursor'], updates=[make_entry(98)])
+        reserve = NAME_PROOF_JSONRPC_ENVELOPE_RESERVE
+        frame_limit = max_bytes + reserve + 1
+        interface, framer = make_real_frame_interface(frame_limit)
+        responses = [
+            (first, 0),
+            (second, frame_limit - response_wire_bytes(second)),
+            (third, 0),
+        ]
+        wires, page_calls = install_real_frame_responses(
+            interface, framer, responses)
+        network = Network.__new__(Network)
+        network.interface = interface
+        with self.assertRaisesRegex(RequestCorrupted, 'received-wire allowance'):
+            await network.name_get_value_proof_complete(
+                SH, cp_height=0, max_bytes=max_bytes)
+        self.assertEqual([None, 'second'], [
+            call[1]['cursor'] for call in page_calls])
+        self.assertEqual(frame_limit, len(wires[2]))
+        self.assertEqual(1, len(responses))
+        self.assertIs(third, responses[0][0])
 
     async def test_page_request_rejects_frame_limits_at_or_below_reserve(self):
         reserve = NAME_PROOF_JSONRPC_ENVELOPE_RESERVE
