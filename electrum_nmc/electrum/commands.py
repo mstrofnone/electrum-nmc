@@ -68,6 +68,8 @@ from . import constants
 from .name_spv import (BlockchainChangedDuringNameProof, MissingNameProofHeader,
                        verify_name_proof_chain)
 from .network import UntrustedServerReturnedError
+from .interface import NameProofPageUnsupported, RequestCorrupted
+from .blockchain import hash_header
 
 
 if TYPE_CHECKING:
@@ -1459,6 +1461,18 @@ class Commands:
         except (TypeError, ValueError):
             use_name_proof = False
         if use_name_proof:
+            complete_pages = getattr(
+                self.network, 'name_get_value_proof_complete', None)
+            if complete_pages is not None:
+                try:
+                    return await self._name_show_from_pagination(
+                        sh, identifier_bytes,
+                        name_encoding=name_encoding, value_encoding=value_encoding,
+                        wallet=wallet)
+                except NameProofPageUnsupported:
+                    # No capability, or a stale first-page capability only.
+                    # Aggregate errors after any accepted page are not this type.
+                    pass
             try:
                 proof_entries = await self.network.name_get_value_proof(sh)
             except UntrustedServerReturnedError as e:
@@ -1662,19 +1676,44 @@ class Commands:
                 'local chain height {}, server chain height {})'
                 .format(height, local_chain_height, server_chain_height))
 
+    async def _name_show_from_pagination(
+            self, sh, identifier_bytes, *, name_encoding, value_encoding, wallet=None):
+        """Authenticate a paginated history and require a fresh current snapshot."""
+        for attempt in range(2):
+            history = await self.network.name_get_value_proof_complete(sh)
+            if not history.entries and history.terminal != 'history_end':
+                raise RequestCorrupted('empty paginated history is not first-page history_end')
+            try:
+                return await self._name_show_from_proof(
+                    identifier_bytes, history.entries,
+                    name_encoding=name_encoding, value_encoding=value_encoding,
+                    wallet=wallet, snapshot=history.snapshot,
+                    transaction_ordered=True)
+            except BlockchainChangedDuringNameProof:
+                if attempt:
+                    raise
+                # Discard every entry/cursor from the stale operation.  The
+                # Network aggregate independently enforces its own retry cap.
+                continue
+        raise AssertionError('unreachable')
+
     async def _name_show_from_proof(self, identifier_bytes, proof_entries, *,
-                                    name_encoding, value_encoding, wallet=None):
-        if not proof_entries:
+                                    name_encoding, value_encoding, wallet=None,
+                                    snapshot=None, transaction_ordered=False):
+        if not proof_entries and snapshot is None:
             raise NameNeverExistedError("Name purportedly never existed")
 
         # As in legacy name_show, checkpoint-region headers might be absent
         # until their containing chunk is requested.  A long proof can have
         # many updates in one chunk, so request each missing chunk only once.
         max_checkpoint = constants.net.max_checkpoint()
+        required_heights = {entry['height'] for entry in proof_entries}
+        if snapshot is not None:
+            required_heights.add(snapshot.height)
         missing_chunks = {
-            entry['height'] // 2016 for entry in proof_entries
-            if entry['height'] <= max_checkpoint
-            and self.network.blockchain().read_header(entry['height']) is None
+            height // 2016 for height in required_heights
+            if height <= max_checkpoint
+            and self.network.blockchain().read_header(height) is None
         }
         for chunk_index in sorted(missing_chunks):
             await self.network.request_chunk(chunk_index * 2016, None)
@@ -1685,6 +1724,24 @@ class Commands:
             chain = self.network.blockchain()
             local_chain_height = self.network.get_local_height()
             server_chain_height = self.network.get_server_height()
+            if snapshot is not None:
+                if snapshot.height > local_chain_height:
+                    raise NotSynchronizedException(
+                        'name proof snapshot is above the authenticated local chain')
+                snapshot_header = chain.read_header(snapshot.height)
+                if snapshot_header is None:
+                    raise MissingNameProofHeader(snapshot.height)
+                if hash_header(snapshot_header) != snapshot.block_hash:
+                    raise BlockchainChangedDuringNameProof(
+                        'name proof snapshot hash is not on the authenticated local chain')
+                if (snapshot.height != local_chain_height
+                        or snapshot.height != server_chain_height):
+                    raise BlockchainChangedDuringNameProof(
+                        'name proof snapshot is not the current local/server chain tip')
+                if not proof_entries:
+                    # Server-purported absence is compatible only after the
+                    # unique empty-page shape and a fresh snapshot authenticate.
+                    raise NameNeverExistedError("Name purportedly never existed")
             self._check_name_update_height(
                 proof_entries[0]['height'], local_chain_height, server_chain_height)
             headers = {}
@@ -1696,13 +1753,20 @@ class Commands:
                 headers[height] = header
             verified = verify_name_proof_chain(
                 proof_entries, identifier_bytes, headers,
-                max_checkpoint=max_checkpoint)
+                max_checkpoint=max_checkpoint,
+                transaction_ordered=transaction_ordered)
             newest = verified[0]
             if (self.network.blockchain() is not chain
                     or self.network.get_local_height() != local_chain_height
                     or self.network.get_server_height() != server_chain_height):
                 raise BlockchainChangedDuringNameProof(
                     'blockchain view changed during name proof verification')
+            if snapshot is not None:
+                final_snapshot_header = chain.read_header(snapshot.height)
+                if (final_snapshot_header is None
+                        or hash_header(final_snapshot_header) != snapshot.block_hash):
+                    raise BlockchainChangedDuringNameProof(
+                        'name proof snapshot changed before result formatting')
 
             name_op = newest.name_output.name_op
             expires_in, expires_time = name_expiration_datetime_estimate(newest.height, chain)

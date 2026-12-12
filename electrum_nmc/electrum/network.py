@@ -21,6 +21,7 @@
 # CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 import asyncio
+import math
 import time
 import queue
 import os
@@ -55,9 +56,13 @@ from . import bitcoin
 from . import dns_hacks
 from .transaction import Transaction
 from .blockchain import Blockchain, HEADER_SIZE
-from .interface import (Interface, PREFERRED_NETWORK_PROTOCOL,
-                        RequestTimedOut, NetworkTimeout, BUCKET_NAME_OF_ONION_SERVERS,
-                        NetworkException, RequestCorrupted, ServerAddr)
+from .interface import (
+    DEFAULT_NAME_PROOF_PAGE_MAX_BYTES, DEFAULT_NAME_PROOF_PAGE_MAX_ENTRIES,
+    Interface, PREFERRED_NETWORK_PROTOCOL, RequestTimedOut, NetworkTimeout,
+    BUCKET_NAME_OF_ONION_SERVERS, NetworkException, RequestCorrupted, ServerAddr,
+    NameProofHistory, NameProofInterfaceChanged, NameProofPageMethodNotFound,
+    NameProofPageUnsupported, NameProofPaginationLimit, NameProofSnapshotChanged,
+    _name_proof_entry_txid)
 from .version import PROTOCOL_VERSION
 from .simple_config import SimpleConfig
 from .i18n import _
@@ -77,6 +82,12 @@ _logger = get_logger(__name__)
 NUM_TARGET_CONNECTED_SERVERS = 10
 NUM_STICKY_SERVERS = 4
 NUM_RECENT_SERVERS = 20
+NAME_PROOF_MAX_TOTAL_ENTRIES = 36_001
+NAME_PROOF_MAX_TOTAL_PAGES = 1_000
+NAME_PROOF_MAX_TOTAL_BYTES = 64 * 1024 * 1024
+NAME_PROOF_PAGE_TIMEOUT = 30
+NAME_PROOF_TOTAL_TIMEOUT = 120
+NAME_PROOF_SNAPSHOT_RETRY_ERRORS = {-32041, -32042}
 
 
 def parse_servers(result: Sequence[Tuple[str, str, List[str]]]) -> Dict[str, dict]:
@@ -1157,6 +1168,237 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
     @catch_server_exceptions
     async def name_get_value_proof(self, sh: str, *, timeout=None) -> List[dict]:
         return await self.interface.name_get_value_proof(sh=sh, timeout=timeout)
+
+    def _assert_name_proof_interface(self, iface: Interface, generation: int) -> None:
+        disconnected = getattr(iface, 'got_disconnected', None)
+        if (self.interface is not iface
+                or getattr(iface, 'generation', 0) != generation
+                or disconnected is not None and disconnected.is_set()):
+            raise NameProofInterfaceChanged(
+                'name proof paging interface changed or disconnected')
+
+    async def _call_name_proof_pinned(
+            self, iface: Interface, generation: int, awaitable_factory, timeout: float):
+        """Run one cancellable request without generic retry or interface failover."""
+        self._assert_name_proof_interface(iface, generation)
+        request_task = asyncio.create_task(awaitable_factory())
+        tasks = {request_task}
+        disconnected = getattr(iface, 'got_disconnected', None)
+        if disconnected is not None:
+            tasks.add(asyncio.create_task(disconnected.wait()))
+        disconnect_task = next((task for task in tasks if task is not request_task), None)
+        try:
+            done, unused_pending = await asyncio.wait(
+                tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                raise RequestTimedOut('name proof page request timed out')
+            if disconnect_task is not None and disconnect_task in done:
+                raise NameProofInterfaceChanged(
+                    'name proof paging interface disconnected')
+            try:
+                result = request_task.result()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                try:
+                    self._assert_name_proof_interface(iface, generation)
+                except NameProofInterfaceChanged as changed:
+                    raise changed from e
+                raise
+            self._assert_name_proof_interface(iface, generation)
+            return result
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    @staticmethod
+    def _validate_name_proof_timeout(name: str, value: float) -> None:
+        valid = type(value) in (int, float) and value > 0
+        try:
+            valid = valid and math.isfinite(value)
+        except OverflowError:
+            valid = False
+        if not valid:
+            raise ValueError(f'{name} must be finite and greater than zero')
+
+    @staticmethod
+    def _name_proof_remaining(deadline: float) -> float:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise NameProofPaginationLimit('name proof aggregate deadline exhausted')
+        return remaining
+
+    async def iter_name_value_proof_pages(
+            self, sh: str, *, cp_height: Optional[int] = None,
+            max_entries: int = DEFAULT_NAME_PROOF_PAGE_MAX_ENTRIES,
+            max_bytes: int = DEFAULT_NAME_PROOF_PAGE_MAX_BYTES,
+            page_timeout: float = NAME_PROOF_PAGE_TIMEOUT,
+            timeout: float = NAME_PROOF_TOTAL_TIMEOUT,
+            max_total_entries: int = NAME_PROOF_MAX_TOTAL_ENTRIES,
+            max_total_pages: int = NAME_PROOF_MAX_TOTAL_PAGES,
+            max_total_bytes: int = NAME_PROOF_MAX_TOTAL_BYTES,
+            _deadline: Optional[float] = None, _budget: Optional[dict] = None):
+        """Yield transport-validated pages pinned to one Interface generation.
+
+        Pages are not SPV-verified.  Disconnects/snapshot errors abort this
+        iterator; only the private aggregate may restart from page zero once.
+        Early callers should ``aclose()`` the iterator.  Caller cancellation is
+        propagated unchanged and no request task is left running.  Neither an
+        early close nor an error establishes an oldest anchor or name absence.
+        """
+        if cp_height is None:
+            cp_height = constants.net.max_checkpoint()
+        integer_limits = (
+            ('cp_height', cp_height, 0), ('max_entries', max_entries, 1),
+            ('max_bytes', max_bytes, 1), ('max_total_entries', max_total_entries, 0),
+            ('max_total_pages', max_total_pages, 1),
+            ('max_total_bytes', max_total_bytes, 1),
+        )
+        for name, value, minimum in integer_limits:
+            if type(value) is not int or value < minimum:
+                raise ValueError(f'{name} must be an integer >= {minimum}')
+        if max_entries > 100:
+            raise ValueError('max_entries cannot exceed 100')
+        for name, value in (('page_timeout', page_timeout), ('timeout', timeout)):
+            self._validate_name_proof_timeout(name, value)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout if _deadline is None else _deadline
+        budget = {'pages': 0, 'entries': 0, 'bytes': 0} if _budget is None else _budget
+        iface = self.interface
+        if iface is None:
+            raise NameProofInterfaceChanged('no interface for name proof paging')
+        generation = getattr(iface, 'generation', 0)
+        features = await self._call_name_proof_pinned(
+            iface, generation, iface.get_name_proof_page_features,
+            min(page_timeout, self._name_proof_remaining(deadline)))
+        if features is None:
+            raise NameProofPageUnsupported('name proof page capability is unavailable')
+
+        cursor = None
+        snapshot = None
+        previous_height = None
+        seen_txids = set()
+        returned_cursors = set()
+        pages_seen = 0
+        while True:
+            if budget['pages'] >= max_total_pages:
+                raise NameProofPaginationLimit('name proof page budget exhausted')
+            remaining = self._name_proof_remaining(deadline)
+            try:
+                page = await self._call_name_proof_pinned(
+                    iface, generation,
+                    lambda: iface.name_get_value_proof_page(
+                        sh, cp_height=cp_height, cursor=cursor,
+                        max_entries=max_entries, max_bytes=max_bytes,
+                        timeout=min(page_timeout, remaining)),
+                    min(page_timeout, remaining))
+            except aiorpcx.jsonrpc.CodeMessageError as e:
+                if e.code in NAME_PROOF_SNAPSHOT_RETRY_ERRORS:
+                    raise NameProofSnapshotChanged(e) from e
+                if e.code == aiorpcx.jsonrpc.JSONRPC.METHOD_NOT_FOUND:
+                    if pages_seen:
+                        raise RequestCorrupted(
+                            'name proof capability disappeared after an accepted page') from e
+                    iface._mark_name_proof_page_unsupported()
+                    raise NameProofPageMethodNotFound(e) from e
+                raise UntrustedServerReturnedError(original_exception=e) from e
+
+            if snapshot is None:
+                snapshot = page.snapshot
+            elif page.snapshot != snapshot:
+                raise RequestCorrupted('name proof pages changed snapshot')
+            if previous_height is not None and page.updates:
+                if page.updates[0]['height'] > previous_height:
+                    raise RequestCorrupted('name proof page boundary heights increased')
+            for entry in page.updates:
+                height = entry['height']
+                if previous_height is not None and height > previous_height:
+                    raise RequestCorrupted('name proof aggregate heights increased')
+                previous_height = height
+                txid = _name_proof_entry_txid(entry)
+                if txid in seen_txids:
+                    raise RequestCorrupted(f'duplicate txid across name proof pages: {txid}')
+                seen_txids.add(txid)
+            if page.next_cursor is not None:
+                if page.next_cursor == cursor or page.next_cursor in returned_cursors:
+                    raise RequestCorrupted('name proof cursor made no unused progress')
+                returned_cursors.add(page.next_cursor)
+
+            budget['pages'] += 1
+            budget['entries'] += len(page.updates)
+            # The exact received frame charge cannot exceed the remaining
+            # aggregate allowance; Python integers make this addition overflow-safe.
+            if page.wire_bytes > max_total_bytes - budget['bytes']:
+                raise NameProofPaginationLimit('name proof aggregate byte budget exhausted')
+            budget['bytes'] += page.wire_bytes
+            pages_seen += 1
+            if budget['entries'] > max_total_entries:
+                raise NameProofPaginationLimit('name proof aggregate entry budget exhausted')
+            self._name_proof_remaining(deadline)
+            yield page
+            if page.complete:
+                self._name_proof_remaining(deadline)
+                return
+            cursor = page.next_cursor
+
+    async def name_get_value_proof_complete(
+            self, sh: str, *, cp_height: Optional[int] = None,
+            max_entries: int = DEFAULT_NAME_PROOF_PAGE_MAX_ENTRIES,
+            max_bytes: int = DEFAULT_NAME_PROOF_PAGE_MAX_BYTES,
+            page_timeout: float = NAME_PROOF_PAGE_TIMEOUT,
+            timeout: float = NAME_PROOF_TOTAL_TIMEOUT,
+            max_total_entries: int = NAME_PROOF_MAX_TOTAL_ENTRIES,
+            max_total_pages: int = NAME_PROOF_MAX_TOTAL_PAGES,
+            max_total_bytes: int = NAME_PROOF_MAX_TOTAL_BYTES) -> NameProofHistory:
+        """Return a transport-complete, explicitly unverified name history.
+
+        Only disconnect/interface/snapshot failures can cause one page-zero
+        restart.  All attempts share the original monotonic deadline/budgets.
+        """
+        self._validate_name_proof_timeout('page_timeout', page_timeout)
+        self._validate_name_proof_timeout('timeout', timeout)
+        deadline = asyncio.get_running_loop().time() + timeout
+        budget = {'pages': 0, 'entries': 0, 'bytes': 0}
+        for attempt in range(2):
+            entries = []
+            snapshot = None
+            terminal = None
+            try:
+                async for page in self.iter_name_value_proof_pages(
+                        sh, cp_height=cp_height, max_entries=max_entries,
+                        max_bytes=max_bytes, page_timeout=page_timeout, timeout=timeout,
+                        max_total_entries=max_total_entries,
+                        max_total_pages=max_total_pages,
+                        max_total_bytes=max_total_bytes,
+                        _deadline=deadline, _budget=budget):
+                    entries.extend(page.updates)
+                    snapshot = page.snapshot
+                    terminal = page.terminal
+            except NameProofPageMethodNotFound:
+                if budget['pages']:
+                    raise RequestCorrupted(
+                        'page method vanished after an earlier accepted page')
+                raise
+            except NameProofPageUnsupported:
+                if budget['pages']:
+                    raise RequestCorrupted(
+                        'page capability vanished after an earlier accepted page')
+                raise
+            except (NameProofInterfaceChanged, NameProofSnapshotChanged):
+                if attempt:
+                    raise
+                self._name_proof_remaining(deadline)
+                continue
+            if snapshot is None or terminal is None:
+                raise RequestCorrupted('name proof iterator ended without a terminal page')
+            if not entries and terminal != 'history_end':
+                raise RequestCorrupted('empty aggregate has a non-history terminal')
+            history = NameProofHistory(tuple(entries), snapshot, terminal)
+            self._name_proof_remaining(deadline)
+            return history
+        raise AssertionError('unreachable')
 
     @best_effort_reliable
     @catch_server_exceptions

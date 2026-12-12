@@ -57,6 +57,7 @@ class VerifiedNameUpdate:
     name_vout: int
     name_output: TxOutput
     header: dict
+    tx_pos: int
 
 
 def _validate_name_output(tx: Transaction, identifier: bytes, height: int) -> tuple:
@@ -101,8 +102,14 @@ def _compare_checkpoint_header(entry: dict, local_header: dict, height: int) -> 
 def verify_name_proof_chain(
         entries: Sequence[dict], identifier: bytes, headers: Dict[int, dict], *,
         max_checkpoint: Optional[int] = None,
-        expiration: Optional[int] = None) -> List[VerifiedNameUpdate]:
-    """Verify newest-first proof entries against authenticated local headers."""
+        expiration: Optional[int] = None,
+        transaction_ordered: bool = False) -> List[VerifiedNameUpdate]:
+    """Verify newest-first proof entries against authenticated local headers.
+
+    Legacy mode retains strict-height ordering.  Opt-in transaction ordering
+    additionally permits same-block chains only after each Merkle position is
+    authenticated, and then requires strictly decreasing (height, position).
+    """
     if max_checkpoint is None:
         max_checkpoint = constants.net.max_checkpoint()
 
@@ -110,7 +117,9 @@ def verify_name_proof_chain(
     previous_height = None
     for entry in entries:
         height = entry['height']
-        if previous_height is not None and height >= previous_height:
+        if previous_height is not None and (
+                height > previous_height
+                or height == previous_height and not transaction_ordered):
             raise NameProofVerificationError('name proof heights are not strictly descending')
         previous_height = height
         header = headers.get(height)
@@ -132,11 +141,17 @@ def verify_name_proof_chain(
             raise NameProofVerificationError(
                 f'transaction {txid} is not included at height {height}') from e
         name_vout, name_output = _validate_name_output(tx, identifier, height)
+        # A Merkle position is ordering evidence only after its proof verifies.
+        tx_pos = tx_merkle['pos']
         verified.append(VerifiedNameUpdate(
             height=height, tx=tx, txid=txid, name_vout=name_vout,
-            name_output=name_output, header=header))
+            name_output=name_output, header=header, tx_pos=tx_pos))
 
     for newer, older in zip(verified, verified[1:]):
+        if (transaction_ordered and newer.height == older.height
+                and newer.tx_pos <= older.tx_pos):
+            raise NameProofVerificationError(
+                'same-block name updates are not in strictly decreasing transaction order')
         if newer.name_output.name_op['op'] != OP_NAME_UPDATE:
             raise NameProofVerificationError('a non-oldest linked update is not NAME_UPDATE')
         expected_prevout = (bfh(older.txid), older.name_vout)
@@ -151,7 +166,10 @@ def verify_name_proof_chain(
         gap = newer.height - older.height
         expiration_depth = (name_expiration_at(newer.height)
                             if expiration is None else expiration)
-        if gap <= 0 or gap >= expiration_depth:
+        same_block_ordered = (
+            transaction_ordered and gap == 0 and newer.tx_pos > older.tx_pos)
+        if (gap < 0 or gap >= expiration_depth
+                or gap == 0 and not same_block_ordered):
             raise NameProofVerificationError(
                 f'name update expiration gap {gap} is outside [1, {expiration_depth})')
 

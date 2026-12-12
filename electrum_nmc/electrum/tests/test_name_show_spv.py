@@ -6,16 +6,22 @@ from unittest import mock
 
 from aiorpcx.jsonrpc import JSONRPC, RPCError
 
+from electrum import constants
 from electrum.commands import (Commands, NameExpiredError, NameNeverExistedError,
                                NameSemiExpiredError, NameUnconfirmedError,
                                NotSynchronizedException)
-from electrum.interface import RequestCorrupted
+from electrum.blockchain import hash_header
+from electrum.interface import (
+    NameProofHistory, NameProofInterfaceChanged, NameProofPageMethodNotFound,
+    NameProofPageUnsupported, NameProofPaginationLimit, NameProofSnapshot,
+    RequestCorrupted, RequestTimedOut)
 from electrum.name_spv import (BlockchainChangedDuringNameProof,
                                NameProofVerificationError)
 from electrum.names import OP_NAME_UPDATE, name_identifier_to_scripthash
 from electrum.network import UntrustedServerReturnedError
 
-from .test_name_spv import IDENTIFIER, make_entry, make_header, make_name_tx
+from .test_name_spv import (
+    IDENTIFIER, make_entry, make_header, make_name_tx, make_same_block_entries)
 
 
 class FakeChain:
@@ -43,6 +49,7 @@ class FakeNetwork:
         self.logger = mock.Mock()
         self.bhi_lock = asyncio.Lock()
         self.name_get_value_proof = mock.AsyncMock()
+        self.name_get_value_proof_complete = None
         self.get_history_for_scripthash = mock.AsyncMock(return_value=[])
         self.request_chunk = mock.AsyncMock()
         self.local_heights = None
@@ -59,6 +66,20 @@ class FakeNetwork:
 
     def get_server_height(self):
         return self.chain.height()
+
+
+def make_history(chain, entries=(), *, height=None, block_hash=None,
+                 terminal='history_end'):
+    if height is None:
+        height = chain.height()
+    if block_hash is None:
+        block_hash = hash_header(chain.read_header(height))
+    return NameProofHistory(
+        tuple(entries), NameProofSnapshot(height, block_hash), terminal)
+
+
+def enable_pagination(network, histories):
+    network.name_get_value_proof_complete = mock.AsyncMock(side_effect=histories)
 
 
 def make_commands(network):
@@ -204,6 +225,201 @@ class TestNameShowProof(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(NameProofVerificationError, r'\[1, 12000\)'):
             await make_commands(network).name_show('d/example')
         network.get_history_for_scripthash.assert_not_awaited()
+
+
+class TestPaginatedNameShow(unittest.IsolatedAsyncioTestCase):
+
+    @classmethod
+    def tearDownClass(cls):
+        super().tearDownClass()
+        asyncio.set_event_loop(asyncio.new_event_loop())
+
+    async def test_paginated_same_block_proof_preserves_result_shape(self):
+        oldest = make_name_tx()
+        newest = make_name_tx(
+            op=OP_NAME_UPDATE, value=b'paginated', prevout=(oldest.txid(), 0))
+        entries, header = make_same_block_entries(newest, oldest, 100)
+        chain = FakeChain({100: header})
+        network = FakeNetwork(chain)
+        enable_pagination(network, [make_history(chain, entries)])
+
+        result = await make_commands(network).name_show(
+            'd/example', value_encoding='hex')
+
+        self.assertEqual(newest.txid(), result['txid'])
+        self.assertEqual(b'paginated'.hex(), result['value'])
+        self.assertEqual(100, result['height'])
+        self.assertEqual({
+            'name', 'name_encoding', 'value', 'value_encoding', 'txid', 'vout',
+            'address', 'height', 'expires_in', 'expires_time', 'expired',
+            'semi_expires_in', 'semi_expires_time', 'semi_expired', 'ismine',
+        }, set(result))
+        network.name_get_value_proof_complete.assert_awaited_once_with(
+            name_identifier_to_scripthash(IDENTIFIER))
+        network.name_get_value_proof.assert_not_awaited()
+        network.get_history_for_scripthash.assert_not_awaited()
+
+    async def test_no_capability_or_first_page_method_uses_monolithic_once(self):
+        tx = make_name_tx()
+        entry, header = make_entry(tx, 100)
+        method_error = RPCError(JSONRPC.METHOD_NOT_FOUND, 'unknown method')
+        for error in (NameProofPageUnsupported('no capability'),
+                      NameProofPageMethodNotFound(method_error)):
+            with self.subTest(error=type(error).__name__):
+                chain = FakeChain({100: header})
+                network = FakeNetwork(chain)
+                enable_pagination(network, [error])
+                network.name_get_value_proof.return_value = [entry]
+
+                result = await make_commands(network).name_show('d/example')
+
+                self.assertEqual(tx.txid(), result['txid'])
+                network.name_get_value_proof.assert_awaited_once()
+                network.get_history_for_scripthash.assert_not_awaited()
+
+    async def test_transport_and_verification_errors_never_downgrade(self):
+        tx = make_name_tx()
+        entry, header = make_entry(tx, 100)
+        errors = (
+            RequestCorrupted('bad page'),
+            NameProofPaginationLimit('budget'),
+            RequestTimedOut('timeout'),
+            NameProofInterfaceChanged('disconnect'),
+            UntrustedServerReturnedError(
+                original_exception=RPCError(JSONRPC.INVALID_ARGS, 'bad request')),
+        )
+        for error in errors:
+            with self.subTest(error=type(error).__name__):
+                network = FakeNetwork(FakeChain({100: header}))
+                enable_pagination(network, [error])
+                with self.assertRaises(type(error)):
+                    await make_commands(network).name_show('d/example')
+                network.name_get_value_proof.assert_not_awaited()
+                network.get_history_for_scripthash.assert_not_awaited()
+
+        network = FakeNetwork(FakeChain({100: header}))
+        bad_entry = copy.deepcopy(entry)
+        bad_entry['tx_merkle']['merkle'] = ['ff' * 32]
+        enable_pagination(network, [make_history(network.chain, [bad_entry])])
+        with self.assertRaises(NameProofVerificationError):
+            await make_commands(network).name_show('d/example')
+        network.name_get_value_proof.assert_not_awaited()
+        network.get_history_for_scripthash.assert_not_awaited()
+
+    async def test_cancellation_does_not_downgrade(self):
+        network = FakeNetwork(FakeChain({}))
+        enable_pagination(network, [asyncio.CancelledError()])
+        with self.assertRaises(asyncio.CancelledError):
+            await make_commands(network).name_show('d/example')
+        network.name_get_value_proof.assert_not_awaited()
+        network.get_history_for_scripthash.assert_not_awaited()
+
+    async def test_chain_extension_discards_stale_pages_and_retries_once(self):
+        tx = make_name_tx()
+        entry, header = make_entry(tx, 100)
+        stale_header = make_header('22' * 32, 999)
+        chain = FakeChain({100: header, 999: stale_header})
+        network = FakeNetwork(chain)
+        enable_pagination(network, [
+            make_history(chain, [entry], height=999),
+            make_history(chain, [entry]),
+        ])
+
+        result = await make_commands(network).name_show('d/example')
+
+        self.assertEqual(tx.txid(), result['txid'])
+        self.assertEqual(2, network.name_get_value_proof_complete.await_count)
+        network.name_get_value_proof.assert_not_awaited()
+
+    async def test_snapshot_hash_mismatch_discards_pages_and_retries(self):
+        tx = make_name_tx()
+        entry, header = make_entry(tx, 100)
+        chain = FakeChain({100: header})
+        network = FakeNetwork(chain)
+        enable_pagination(network, [
+            make_history(chain, [entry], block_hash='44' * 32),
+            make_history(chain, [entry]),
+        ])
+
+        result = await make_commands(network).name_show('d/example')
+
+        self.assertEqual(tx.txid(), result['txid'])
+        self.assertEqual(2, network.name_get_value_proof_complete.await_count)
+        network.name_get_value_proof.assert_not_awaited()
+
+    async def test_canonical_but_stale_snapshot_never_returns_current(self):
+        tx = make_name_tx()
+        entry, header = make_entry(tx, 100)
+        stale_header = make_header('22' * 32, 999)
+        chain = FakeChain({100: header, 999: stale_header})
+        network = FakeNetwork(chain)
+        enable_pagination(network, [
+            make_history(chain, [entry], height=999),
+            make_history(chain, [entry], height=999),
+        ])
+        with self.assertRaises(BlockchainChangedDuringNameProof):
+            await make_commands(network).name_show('d/example')
+        self.assertEqual(2, network.name_get_value_proof_complete.await_count)
+        network.name_get_value_proof.assert_not_awaited()
+
+    async def test_snapshot_above_tip_is_not_absence_or_fallback(self):
+        chain = FakeChain({})
+        network = FakeNetwork(chain)
+        enable_pagination(network, [make_history(
+            chain, height=1001, block_hash='33' * 32)])
+        with self.assertRaises(NotSynchronizedException):
+            await make_commands(network).name_show('d/example')
+        network.name_get_value_proof.assert_not_awaited()
+        network.get_history_for_scripthash.assert_not_awaited()
+
+    async def test_empty_first_terminal_is_only_server_purported_absence(self):
+        chain = FakeChain({})
+        network = FakeNetwork(chain)
+        enable_pagination(network, [make_history(chain)])
+        with self.assertRaises(NameNeverExistedError):
+            await make_commands(network).name_show('d/example')
+        network.name_get_value_proof.assert_not_awaited()
+        network.get_history_for_scripthash.assert_not_awaited()
+
+    async def test_empty_expiration_terminal_is_malformed_not_absence(self):
+        chain = FakeChain({})
+        network = FakeNetwork(chain)
+        enable_pagination(network, [make_history(chain, terminal='expired_gap')])
+        with self.assertRaises(RequestCorrupted):
+            await make_commands(network).name_show('d/example')
+        network.name_get_value_proof.assert_not_awaited()
+        network.get_history_for_scripthash.assert_not_awaited()
+
+    async def test_expiration_terminal_does_not_trust_unanchored_oldest(self):
+        unanchored = make_name_tx(op=OP_NAME_UPDATE)
+        height = constants.net.max_checkpoint() + 1
+        entry, header = make_entry(unanchored, height)
+        chain = FakeChain({height: header}, tip=height + 20)
+        network = FakeNetwork(chain)
+        enable_pagination(network, [make_history(
+            chain, [entry], terminal='expired_gap')])
+        with self.assertRaisesRegex(NameProofVerificationError, 'oldest'):
+            await make_commands(network).name_show('d/example')
+        network.name_get_value_proof.assert_not_awaited()
+        network.get_history_for_scripthash.assert_not_awaited()
+
+    async def test_chain_change_after_verification_retries_then_fails(self):
+        tx = make_name_tx()
+        entry, header = make_entry(tx, 100)
+        chain = FakeChain({100: header})
+        network = FakeNetwork(chain)
+
+        async def changing_history(sh):
+            network.local_heights = [1000, 1001]
+            return make_history(chain, [entry])
+
+        network.name_get_value_proof_complete = mock.AsyncMock(
+            side_effect=changing_history)
+        with self.assertRaises(BlockchainChangedDuringNameProof):
+            await make_commands(network).name_show('d/example')
+        self.assertEqual(2, network.name_get_value_proof_complete.await_count)
+        network.name_get_value_proof.assert_not_awaited()
+
 
 
 class TestNewestUpdatePolicy(unittest.TestCase):
