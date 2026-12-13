@@ -7,7 +7,7 @@ from aiorpcx import NewlineFramer
 from aiorpcx.jsonrpc import JSONRPC, RPCError
 
 from electrum.interface import (
-    MAX_NAME_STATE_RESPONSE_BYTES, NAME_STATE_PROOF_FEATURE, Interface,
+    MAX_NAME_STATE_RESPONSE_BYTES, NAME_PROOF_PAGE_FEATURE, NAME_STATE_PROOF_FEATURE, Interface,
     NameStateProofFeatures, RequestCorrupted,
     parse_name_state_proof_features, parse_name_state_proof_response)
 from electrum.name_state_spv import (
@@ -174,6 +174,17 @@ class TestNameStateInterface(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(NameStateUnsupported):
                 await interface.name_get_state_proof(NAME.hex())
             interface.session.send_request_with_wire_bytes.assert_not_awaited()
+
+    async def test_malformed_legacy_capability_does_not_block_state_capability(self):
+        interface = make_interface()
+        interface.session.send_request.return_value = {
+            NAME_STATE_PROOF_FEATURE: features()[NAME_STATE_PROOF_FEATURE],
+            NAME_PROOF_PAGE_FEATURE: {'version': 1},
+        }
+        capability = await interface.get_name_state_proof_features()
+        self.assertEqual(1, capability.version)
+        with self.assertRaises(RequestCorrupted):
+            await interface.get_name_proof_page_features()
 
     async def test_generation_change_refetches_features(self):
         interface = make_interface()

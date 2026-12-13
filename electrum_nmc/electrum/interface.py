@@ -928,6 +928,9 @@ class Interface(Logger):
         self.generation = 0
         self.server_features = None
         self._name_proof_page_features = None
+        self._name_proof_page_features_error = None
+        self._name_state_proof_features = None
+        self._name_state_proof_features_error = None
         self._features_generation = None
         self._name_proof_page_unsupported_generation = None
 
@@ -1232,7 +1235,9 @@ class Interface(Logger):
             self.generation += 1
             self.server_features = None
             self._name_proof_page_features = None
+            self._name_proof_page_features_error = None
             self._name_state_proof_features = None
+            self._name_state_proof_features_error = None
             self._features_generation = None
             if exit_early:
                 return
@@ -1538,12 +1543,24 @@ class Interface(Logger):
         generation = getattr(self, 'generation', 0)
         if getattr(self, '_features_generation', None) != generation:
             features = await self.session.send_request('server.features')
-            page_capability = parse_name_proof_page_features(features)
-            state_capability = parse_name_state_proof_features(features)
+            page_capability = None
+            state_capability = None
+            page_error = None
+            state_error = None
+            try:
+                page_capability = parse_name_proof_page_features(features)
+            except RequestCorrupted as exc:
+                page_error = exc
+            try:
+                state_capability = parse_name_state_proof_features(features)
+            except RequestCorrupted as exc:
+                state_error = exc
             # Preserve unknown generic keys; only our extensions are interpreted.
             self.server_features = dict(features)
             self._name_proof_page_features = page_capability
+            self._name_proof_page_features_error = page_error
             self._name_state_proof_features = state_capability
+            self._name_state_proof_features_error = state_error
             self._features_generation = generation
 
     async def get_name_proof_page_features(self) -> Optional[NameProofPageFeatures]:
@@ -1552,11 +1569,15 @@ class Interface(Logger):
         await self._get_features_for_generation()
         if getattr(self, '_name_proof_page_unsupported_generation', None) == generation:
             return None
+        if self._name_proof_page_features_error is not None:
+            raise self._name_proof_page_features_error
         return self._name_proof_page_features
 
     async def get_name_state_proof_features(self) -> Optional[NameStateProofFeatures]:
         """Return this generation's independent consensus-proof capability."""
         await self._get_features_for_generation()
+        if self._name_state_proof_features_error is not None:
+            raise self._name_state_proof_features_error
         return self._name_state_proof_features
 
     async def name_get_state_proof(
