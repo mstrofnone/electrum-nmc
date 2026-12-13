@@ -39,6 +39,7 @@ import concurrent
 from concurrent import futures
 import copy
 import functools
+from dataclasses import replace
 
 import aiorpcx
 from aiorpcx import TaskGroup, ignore_after
@@ -63,6 +64,12 @@ from .interface import (
     NameProofHistory, NameProofInterfaceChanged, NameProofPageMethodNotFound,
     NameProofPageUnsupported, NameProofPaginationLimit, NameProofSnapshotChanged,
     _name_proof_entry_txid)
+from .name_state_spv import (
+    MAX_NAME_STATE_PROOF_BYTES, NameStateError, NameStateInterfaceChanged,
+    NameStateMissingHeader, NameStateNonCanonical, NameStateStale,
+    NameStateTimeout, NameStateUnavailable, NameStateUnsupported,
+    configured_name_state_activation_height,
+    verify_name_state_proof)
 from .version import PROTOCOL_VERSION
 from .simple_config import SimpleConfig
 from .i18n import _
@@ -88,6 +95,7 @@ NAME_PROOF_MAX_TOTAL_BYTES = 64 * 1024 * 1024
 NAME_PROOF_PAGE_TIMEOUT = 30
 NAME_PROOF_TOTAL_TIMEOUT = 120
 NAME_PROOF_SNAPSHOT_RETRY_ERRORS = {-32041, -32042}
+NAME_STATE_PROOF_TIMEOUT = 30
 
 
 def parse_servers(result: Sequence[Tuple[str, str, List[str]]]) -> Dict[str, dict]:
@@ -1399,6 +1407,161 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
             self._name_proof_remaining(deadline)
             return history
         raise AssertionError('unreachable')
+
+    async def name_get_state_proof(
+            self, name: bytes, *, commitment_block_hash: Optional[str] = None,
+            require_current: bool = True, activation_height: Optional[int] = None,
+            max_proof_bytes: int = MAX_NAME_STATE_PROOF_BYTES,
+            timeout: float = NAME_STATE_PROOF_TIMEOUT):
+        """Return an ActiveNameState or AbsentNameState, never legacy history.
+
+        The request and verification are pinned to one Interface generation.
+        require_current means the authenticated commitment must remain the
+        local tip for the whole operation. With it disabled, an explicitly
+        requested historical commitment is verified against local headers and
+        labeled with the local tip observed at return.
+        """
+        if not isinstance(name, bytes) or not 1 <= len(name) <= 255:
+            raise ValueError('name must be nonempty raw bytes of at most 255 bytes')
+        if type(require_current) is not bool:
+            raise ValueError('require_current must be a bool')
+        if (commitment_block_hash is not None
+                and (not isinstance(commitment_block_hash, str)
+                     or re.fullmatch(r'[0-9a-f]{64}', commitment_block_hash) is None)):
+            raise ValueError('commitment_block_hash must be null or canonical hash256 hex')
+        self._validate_name_proof_timeout('timeout', timeout)
+        if type(max_proof_bytes) is not int or not 1 <= max_proof_bytes <= MAX_NAME_STATE_PROOF_BYTES:
+            raise ValueError('max_proof_bytes is outside the local NMC1 v1 ceiling')
+        activation = configured_name_state_activation_height(
+            self.config, override=activation_height)
+        if activation is None:
+            raise NameStateUnsupported(
+                'NMC1 verified lookup requires explicit regtest activation configuration')
+        if not require_current and commitment_block_hash is None:
+            raise ValueError('historical verified lookup requires a commitment_block_hash')
+        iface = self.interface
+        if iface is None:
+            raise NameStateInterfaceChanged('no interface for verified name state lookup')
+        generation = getattr(iface, 'generation', 0)
+        deadline = asyncio.get_running_loop().time() + timeout
+
+        # Capture the local tip before making a current-looking request. The
+        # response is not trusted to choose a fresh snapshot for us.
+        async with self.bhi_lock:
+            chain = self.blockchain()
+            initial_tip_height = chain.height()
+            initial_tip_hash = chain.get_hash(initial_tip_height)
+        try:
+            proof = await self._call_name_state_pinned(
+                iface, generation,
+                lambda: iface.name_get_state_proof(
+                    name.hex(), commitment_block_hash,
+                    max_proof_bytes=max_proof_bytes,
+                    timeout=self._name_state_remaining(deadline)),
+                self._name_state_remaining(deadline))
+        except NameStateError:
+            raise
+        except (asyncio.TimeoutError, RequestTimedOut) as exc:
+            raise NameStateTimeout('verified name state proof request timed out') from exc
+
+        # All header reads, pure verification, and the final chain/tip recheck
+        # use one lock. No server-provided header or root enters this path.
+        async with self.bhi_lock:
+            if self.blockchain() is not chain:
+                raise NameStateNonCanonical('local blockchain changed during verified lookup')
+            current_tip_height = chain.height()
+            current_tip_hash = chain.get_hash(current_tip_height)
+            if require_current and (current_tip_height != initial_tip_height
+                                    or current_tip_hash != initial_tip_hash):
+                raise NameStateStale('local tip changed while fetching verified name state')
+            state_header = chain.read_header(proof.state_height)
+            commitment_header = chain.read_header(proof.commitment_height)
+            if state_header is None:
+                raise NameStateMissingHeader(proof.state_height)
+            if commitment_header is None:
+                raise NameStateMissingHeader(proof.commitment_height)
+            if not chain.check_header(state_header) or not chain.check_header(commitment_header):
+                raise NameStateNonCanonical('proof header is not on the local canonical chain')
+            verified = verify_name_state_proof(
+                proof, name, state_header=state_header,
+                commitment_header=commitment_header,
+                activation_height=activation, max_proof_bytes=max_proof_bytes)
+            # Recheck both exact hashes after the synchronous verifier too.
+            final_tip_height = chain.height()
+            final_tip_hash = chain.get_hash(final_tip_height)
+            if (self.blockchain() is not chain
+                    or final_tip_height != current_tip_height
+                    or final_tip_hash != current_tip_hash):
+                if require_current:
+                    raise NameStateStale('local tip changed before verified result return')
+                raise NameStateNonCanonical('local chain changed before historical result return')
+            if require_current and proof.commitment_hash != final_tip_hash:
+                raise NameStateStale(
+                    'verified commitment is not the current local tip; refusing current result')
+            historical = (proof.commitment_height != final_tip_height
+                          or proof.commitment_hash != final_tip_hash)
+            return replace(
+                verified, historical=historical,
+                local_tip_height=final_tip_height, local_tip_hash=final_tip_hash)
+
+    async def name_get_state_proof_verified(self, name: bytes, **kwargs):
+        """Explicit alias for callers that want the trust semantics in the name."""
+        return await self.name_get_state_proof(name, **kwargs)
+
+    def _assert_name_state_interface(self, iface: Interface, generation: int) -> None:
+        disconnected = getattr(iface, 'got_disconnected', None)
+        if (self.interface is not iface
+                or getattr(iface, 'generation', 0) != generation
+                or disconnected is not None and disconnected.is_set()):
+            raise NameStateInterfaceChanged(
+                'verified name state interface changed or disconnected')
+
+    async def _call_name_state_pinned(
+            self, iface: Interface, generation: int, awaitable_factory, timeout: float):
+        """Run exactly one state-proof call, with no Network retry/failover."""
+        self._assert_name_state_interface(iface, generation)
+        request_task = asyncio.create_task(awaitable_factory())
+        tasks = {request_task}
+        disconnected = getattr(iface, 'got_disconnected', None)
+        if disconnected is not None:
+            tasks.add(asyncio.create_task(disconnected.wait()))
+        disconnect_task = next((task for task in tasks if task is not request_task), None)
+        try:
+            done, unused_pending = await asyncio.wait(
+                tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                raise NameStateTimeout('verified name state proof request timed out')
+            if disconnect_task is not None and disconnect_task in done:
+                raise NameStateInterfaceChanged(
+                    'verified name state interface disconnected')
+            try:
+                result = request_task.result()
+            except asyncio.CancelledError:
+                raise
+            except (NameStateTimeout, NameStateInterfaceChanged):
+                raise
+            except (asyncio.TimeoutError, RequestTimedOut) as exc:
+                raise NameStateTimeout('verified name state proof request timed out') from exc
+            except Exception as exc:
+                try:
+                    self._assert_name_state_interface(iface, generation)
+                except NameStateInterfaceChanged as changed:
+                    raise changed from exc
+                raise
+            self._assert_name_state_interface(iface, generation)
+            return result
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    @staticmethod
+    def _name_state_remaining(deadline: float) -> float:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise NameStateTimeout('verified name state proof deadline exhausted')
+        return remaining
 
     @best_effort_reliable
     @catch_server_exceptions

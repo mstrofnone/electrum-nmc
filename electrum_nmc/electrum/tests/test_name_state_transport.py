@@ -146,6 +146,11 @@ class TestNameStateResponseParser(unittest.TestCase):
 
 
 class TestNameStateInterface(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def tearDownClass(cls):
+        import asyncio
+        asyncio.set_event_loop(asyncio.new_event_loop())
+
     async def test_pinned_rpc_and_feature_cache(self):
         interface = make_interface()
         value = response()

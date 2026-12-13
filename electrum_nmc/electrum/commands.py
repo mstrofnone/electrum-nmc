@@ -1433,10 +1433,16 @@ class Commands:
         return self.config.fee_per_kb(dyn=dyn, mempool=mempool, fee_level=fee_level)
 
     @command('n')
-    async def name_show(self, identifier, name_encoding='ascii', value_encoding='ascii', options=None, wallet: Abstract_Wallet = None):
-        """Look up the current data for the given name.  Fails if the name
-        doesn't exist.
+    async def name_show(self, identifier, name_encoding='ascii', value_encoding='ascii', options=None, wallet: Abstract_Wallet = None, require_consensus_proof=False):
+        """Look up name data using the legacy policy by default.
+
+        Passing require_consensus_proof=True explicitly selects the separate
+        NMC1 verified operation; no legacy fallback is used in that mode.
         """
+        if require_consensus_proof:
+            return await self.name_show_verified(
+                identifier, name_encoding=name_encoding,
+                value_encoding=value_encoding, options=options, wallet=wallet)
 
         # Handle Namecoin-Core-style options
         if options is not None:
@@ -1790,6 +1796,69 @@ class Commands:
                 "semi_expired": False,
                 "ismine": is_mine,
             }
+
+    @command('n')
+    async def name_show_verified(
+            self, identifier, name_encoding='ascii', value_encoding='ascii',
+            options=None, commitment_block_hash=None, historical=False,
+            timeout=30, wallet: Abstract_Wallet = None):
+        """Return an NMC1 consensus-anchored active or absent state.
+
+        Current lookups require the commitment to remain the local tip. An
+        explicit commitment plus historical=True returns a labeled historical
+        result instead of pretending that delayed state is current.
+        """
+        if options is not None:
+            if "nameEncoding" in options:
+                name_encoding = options["nameEncoding"]
+            if "valueEncoding" in options:
+                value_encoding = options["valueEncoding"]
+            if "commitmentBlockHash" in options:
+                commitment_block_hash = options["commitmentBlockHash"]
+            if "historical" in options:
+                historical = options["historical"]
+        if type(historical) is not bool:
+            raise ValueError('historical must be a bool')
+        name_encoding = Encoding(name_encoding)
+        value_encoding = Encoding(value_encoding)
+        identifier_bytes = name_from_str(identifier, name_encoding)
+        verified = await self.network.name_get_state_proof(
+            identifier_bytes, commitment_block_hash=commitment_block_hash,
+            require_current=not historical, timeout=timeout)
+        result = {
+            'status': verified.status,
+            'name': name_to_str(identifier_bytes, name_encoding),
+            'name_encoding': name_encoding.value,
+            'state_height': verified.state_height,
+            'state_hash': verified.state_hash,
+            'commitment_height': verified.commitment_height,
+            'commitment_hash': verified.commitment_hash,
+            'commitment_version': verified.commitment_version,
+            'historical': verified.historical,
+            'local_tip_height': verified.local_tip_height,
+            'local_tip_hash': verified.local_tip_hash,
+            'proof': 'NMC1 consensus-anchored delayed state (H committed by H+1)',
+        }
+        if verified.status == 'absent':
+            result.update({
+                'value': None, 'value_encoding': value_encoding.value,
+                'txid': None, 'vout': None, 'update_height': None,
+                'owner_script': None, 'outpoint': None,
+            })
+            return result
+        result.update({
+            'value': name_to_str(verified.value, value_encoding),
+            'value_encoding': value_encoding.value,
+            'txid': verified.txid,
+            'vout': verified.vout,
+            'height': verified.update_height,
+            'update_height': verified.update_height,
+            'owner_script': verified.owner_script.hex(),
+            'outpoint': verified.outpoint.hex(),
+            'expired': False,
+            'ismine': None,
+        })
+        return result
 
     @command('w')
     async def removelocaltx(self, txid, wallet: Abstract_Wallet = None):
