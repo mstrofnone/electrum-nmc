@@ -61,6 +61,11 @@ from . import constants
 from .i18n import _
 from .logging import Logger
 from .transaction import Transaction
+from .name_state_spv import (
+    MAX_NAME_STATE_COINBASE_BYTES, MAX_NAME_STATE_MERKLE_BRANCH,
+    MAX_NAME_STATE_PROOF_BYTES, NameStateNonCanonical, NameStatePruned,
+    NameStateProof, NameStateResourceLimit, NameStateStale, NameStateUnavailable,
+    NameStateUnsupported, NameStatePreactivation, strict_hex)
 
 if TYPE_CHECKING:
     from .network import Network
@@ -88,6 +93,11 @@ MAX_NAME_PROOF_CURSOR_BYTES = 4 * 1024
 # Matches the server reserve and covers the JSON-RPC envelope plus newline.
 NAME_PROOF_JSONRPC_ENVELOPE_RESERVE = 1024
 NAME_PROOF_PAGE_TERMINALS = {'history_end', 'expired_gap', 'checkpoint'}
+NAME_STATE_PROOF_FEATURE = 'namecoin_name_state_proof'
+NAME_STATE_PROOF_VERSION = 1
+NAME_STATE_PROOF_FORMAT = 'nmc-radix-v1'
+# Two hexadecimal blobs (proof + coinbase), their JSON metadata, and framing.
+MAX_NAME_STATE_RESPONSE_BYTES = 4_200_000
 
 _KNOWN_NETWORK_PROTOCOLS = {'t', 's'}
 PREFERRED_NETWORK_PROTOCOL = 's'
@@ -260,6 +270,163 @@ def parse_name_proof_page_features(features: Any) -> Optional[NameProofPageFeatu
             or parsed['default_max_bytes'] > parsed['hard_max_bytes']):
         raise RequestCorrupted('inconsistent name proof page capability limits')
     return NameProofPageFeatures(version=1, cursor_version=1, **parsed)
+
+
+@dataclass(frozen=True)
+class NameStateProofFeatures:
+    version: int
+    proof_format: str
+    max_proof_bytes: int
+
+
+def parse_name_state_proof_features(features: Any) -> Optional[NameStateProofFeatures]:
+    """Strictly validate the independent NMC1 state-proof capability."""
+    if not isinstance(features, dict):
+        raise RequestCorrupted('server.features response should be a dict')
+    if NAME_STATE_PROOF_FEATURE not in features:
+        return None
+    capability = _assert_exact_fields(
+        features[NAME_STATE_PROOF_FEATURE],
+        {'version', 'proof_format', 'max_proof_bytes'},
+        'name state proof capability')
+    if type(capability['version']) is not int or capability['version'] != 1:
+        raise RequestCorrupted('unsupported name state proof capability version')
+    if capability['proof_format'] != NAME_STATE_PROOF_FORMAT:
+        raise RequestCorrupted('unsupported name state proof format')
+    maximum = _assert_strict_integer(capability['max_proof_bytes'], positive=True)
+    if maximum > MAX_NAME_STATE_PROOF_BYTES:
+        raise RequestCorrupted('name state proof capability exceeds the local v1 ceiling')
+    return NameStateProofFeatures(1, NAME_STATE_PROOF_FORMAT, maximum)
+
+
+def _assert_name_state_hash(value: Any, description: str) -> str:
+    if not isinstance(value, str) or re.fullmatch(r'[0-9a-f]{64}', value) is None:
+        raise RequestCorrupted(f'{description} must be canonical lowercase hash256 hex')
+    return value
+
+
+def parse_name_state_proof_response(
+        response: Any, requested_name_hex: str, *,
+        requested_commitment_hash: Optional[str], max_proof_bytes: int,
+        wire_bytes: int, max_wire_bytes: int) -> NameStateProof:
+    """Parse exactly B5's object; no root, status, or convenience fields exist."""
+    if type(wire_bytes) is not int or wire_bytes <= 0:
+        raise RequestCorrupted('invalid name state proof response wire accounting')
+    if wire_bytes > max_wire_bytes or wire_bytes > MAX_NAME_STATE_RESPONSE_BYTES + 1024:
+        raise NameStateResourceLimit('name state proof response exceeds its wire budget')
+    response = _assert_exact_fields(
+        response, {'version', 'name_hex', 'state', 'commitment', 'proof'},
+        'name state proof response')
+    if type(response['version']) is not int or response['version'] != 1:
+        raise RequestCorrupted('unsupported name state proof response version')
+    try:
+        name = strict_hex(response['name_hex'], max_bytes=255,
+                          description='name_hex', allow_empty=False)
+        requested_name = strict_hex(requested_name_hex, max_bytes=255,
+                                    description='requested name', allow_empty=False)
+    except ValueError as exc:
+        raise RequestCorrupted(str(exc)) from exc
+    if response['name_hex'] != requested_name_hex or name != requested_name:
+        raise RequestCorrupted('name state proof response has the wrong raw name')
+
+    state = _assert_exact_fields(
+        response['state'], {'height', 'block_hash'}, 'name state snapshot')
+    state_height = _assert_strict_integer(state['height'])
+    state_hash = _assert_name_state_hash(state['block_hash'], 'state block hash')
+    commitment = _assert_exact_fields(
+        response['commitment'],
+        {'height', 'block_hash', 'coinbase', 'tx_merkle'},
+        'name state commitment')
+    commitment_height = _assert_strict_integer(commitment['height'], positive=True)
+    if commitment_height != state_height + 1:
+        raise RequestCorrupted('name state response is not a delayed H/H+1 proof')
+    commitment_hash = _assert_name_state_hash(
+        commitment['block_hash'], 'commitment block hash')
+    if (requested_commitment_hash is not None
+            and commitment_hash != requested_commitment_hash):
+        raise NameStateNonCanonical('server returned a different pinned commitment block')
+    if (not isinstance(commitment['coinbase'], str)
+            or len(commitment['coinbase']) > 2 * MAX_NAME_STATE_COINBASE_BYTES):
+        raise NameStateResourceLimit('name state coinbase exceeds its byte budget')
+    try:
+        coinbase = strict_hex(
+            commitment['coinbase'], max_bytes=MAX_NAME_STATE_COINBASE_BYTES,
+            description='commitment coinbase', allow_empty=False)
+    except ValueError as exc:
+        raise RequestCorrupted(str(exc)) from exc
+
+    merkle = _assert_exact_fields(
+        commitment['tx_merkle'], {'merkle', 'pos'}, 'commitment coinbase Merkle proof')
+    if type(merkle['pos']) is not int or merkle['pos'] != 0:
+        raise RequestCorrupted('commitment coinbase Merkle position must be exactly zero')
+    if not isinstance(merkle['merkle'], list) or len(merkle['merkle']) > MAX_NAME_STATE_MERKLE_BRANCH:
+        raise RequestCorrupted('invalid commitment coinbase Merkle branch')
+    branch = tuple(_assert_name_state_hash(item, 'coinbase Merkle branch item')
+                   for item in merkle['merkle'])
+
+    proof = _assert_exact_fields(
+        response['proof'], {'format', 'bytes'}, 'name state radix proof')
+    if proof['format'] != NAME_STATE_PROOF_FORMAT:
+        raise RequestCorrupted('wrong name state radix proof format')
+    if type(max_proof_bytes) is not int or not 1 <= max_proof_bytes <= MAX_NAME_STATE_PROOF_BYTES:
+        raise ValueError('invalid local name state proof byte limit')
+    if (not isinstance(proof['bytes'], str)
+            or len(proof['bytes']) > 2 * max_proof_bytes):
+        raise NameStateResourceLimit('name state radix proof exceeds its advertised/local budget')
+    try:
+        proof_bytes = strict_hex(
+            proof['bytes'], max_bytes=max_proof_bytes,
+            description='radix proof bytes', allow_empty=False)
+    except ValueError as exc:
+        raise RequestCorrupted(str(exc)) from exc
+    return NameStateProof(
+        name=name, state_height=state_height, state_hash=state_hash,
+        commitment_height=commitment_height, commitment_hash=commitment_hash,
+        coinbase=coinbase, merkle_branch=branch, proof=proof_bytes)
+
+
+def _raise_name_state_rpc_error(error: aiorpcx.jsonrpc.CodeMessageError):
+    """Preserve explicit server failure classes without treating any as absence."""
+    if error.code == JSONRPC.METHOD_NOT_FOUND:
+        raise NameStateUnsupported('server does not implement NMC1 state proofs') from error
+    if error.code in (JSONRPC.EXCESSIVE_RESOURCE_USAGE, JSONRPC.SERVER_BUSY, -32055):
+        raise NameStateResourceLimit('server resource limit during NMC1 state proof') from error
+    stable_codes = {
+        -32050: NameStateUnsupported,
+        -32051: NameStatePreactivation,
+        -32052: NameStateNonCanonical,
+        -32053: NameStateUnavailable,
+        -32054: RequestCorrupted,
+        -32056: NameStateUnavailable,
+    }
+    if error.code in stable_codes:
+        raise stable_codes[error.code](
+            f'server NMC1 state proof failure: {error.message}') from error
+    data = getattr(error, 'data', None)
+    kinds = [error.message] if isinstance(error.message, str) else []
+    if isinstance(data, str):
+        kinds.append(data)
+    elif isinstance(data, dict):
+        for key in ('kind', 'type', 'error'):
+            if isinstance(data.get(key), str):
+                kinds.append(data[key])
+    for kind in kinds:
+        normalized = kind.lower().replace('-', '_')
+        if normalized == 'preactivation':
+            raise NameStatePreactivation('server reports a preactivation commitment') from error
+        if normalized in ('pruned', 'pruned_history', 'proof_pruned'):
+            raise NameStatePruned('server reports pruned name state proof data') from error
+        if normalized in ('reorg', 'noncanonical', 'snapshot_reorged'):
+            raise NameStateNonCanonical('server reports a noncanonical/reorged commitment') from error
+        if normalized in ('stale', 'stale_state'):
+            raise NameStateStale('server reports stale name state data') from error
+        if normalized in ('resource', 'resource_limit', 'work_limit'):
+            raise NameStateResourceLimit('server name state proof resource limit') from error
+        if normalized in ('unavailable', 'proof_unavailable', 'backend_unavailable'):
+            raise NameStateUnavailable('server name state proof is unavailable') from error
+        if normalized in ('unsupported', 'unsupported_version'):
+            raise NameStateUnsupported('server name state proof version is unsupported') from error
+    raise error
 
 
 def _parse_name_value_proof_entry(item: Any) -> Tuple[dict, str]:
@@ -1065,6 +1232,7 @@ class Interface(Logger):
             self.generation += 1
             self.server_features = None
             self._name_proof_page_features = None
+            self._name_state_proof_features = None
             self._features_generation = None
             if exit_early:
                 return
@@ -1366,19 +1534,65 @@ class Interface(Logger):
             raise RequestCorrupted(f"received tx does not match expected txid {tx_hash} (got {tx.txid()})")
         return raw
 
-    async def get_name_proof_page_features(self) -> Optional[NameProofPageFeatures]:
-        """Fetch and cache server.features only for this connection generation."""
+    async def _get_features_for_generation(self) -> None:
         generation = getattr(self, 'generation', 0)
         if getattr(self, '_features_generation', None) != generation:
             features = await self.session.send_request('server.features')
-            capability = parse_name_proof_page_features(features)
-            # Preserve unknown generic keys; only our extension is interpreted.
+            page_capability = parse_name_proof_page_features(features)
+            state_capability = parse_name_state_proof_features(features)
+            # Preserve unknown generic keys; only our extensions are interpreted.
             self.server_features = dict(features)
-            self._name_proof_page_features = capability
+            self._name_proof_page_features = page_capability
+            self._name_state_proof_features = state_capability
             self._features_generation = generation
+
+    async def get_name_proof_page_features(self) -> Optional[NameProofPageFeatures]:
+        """Fetch and cache server.features only for this connection generation."""
+        generation = getattr(self, 'generation', 0)
+        await self._get_features_for_generation()
         if getattr(self, '_name_proof_page_unsupported_generation', None) == generation:
             return None
         return self._name_proof_page_features
+
+    async def get_name_state_proof_features(self) -> Optional[NameStateProofFeatures]:
+        """Return this generation's independent consensus-proof capability."""
+        await self._get_features_for_generation()
+        return self._name_state_proof_features
+
+    async def name_get_state_proof(
+            self, name_hex: str, commitment_block_hash: Optional[str] = None, *,
+            max_proof_bytes: int = MAX_NAME_STATE_PROOF_BYTES,
+            timeout=None) -> NameStateProof:
+        """Fetch one strict NMC1 response; never retry on another interface."""
+        try:
+            strict_hex(name_hex, max_bytes=255, description='name_hex', allow_empty=False)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from exc
+        if (commitment_block_hash is not None
+                and (not isinstance(commitment_block_hash, str)
+                     or re.fullmatch(r'[0-9a-f]{64}', commitment_block_hash) is None)):
+            raise ValueError('commitment_block_hash must be null or canonical hash256 hex')
+        if (self.negotiated_version is None
+                or util.versiontuple(self.negotiated_version) < util.versiontuple('1.4.3')):
+            raise NameStateUnsupported('name state proofs require negotiated protocol 1.4.3')
+        if type(max_proof_bytes) is not int or not 1 <= max_proof_bytes <= MAX_NAME_STATE_PROOF_BYTES:
+            raise ValueError('max_proof_bytes is outside the local NMC1 v1 ceiling')
+        features = await self.get_name_state_proof_features()
+        if features is None:
+            raise NameStateUnsupported('server has no NMC1 name state proof capability')
+        max_proof_bytes = min(max_proof_bytes, features.max_proof_bytes)
+        max_wire_bytes = self._name_proof_wire_allowance(MAX_NAME_STATE_RESPONSE_BYTES)
+        try:
+            response, wire_bytes = await self.session.send_request_with_wire_bytes(
+                'blockchain.name.get_state_proof',
+                [name_hex, commitment_block_hash], timeout=timeout)
+        except aiorpcx.jsonrpc.CodeMessageError as exc:
+            _raise_name_state_rpc_error(exc)
+        return parse_name_state_proof_response(
+            response, name_hex,
+            requested_commitment_hash=commitment_block_hash,
+            max_proof_bytes=max_proof_bytes, wire_bytes=wire_bytes,
+            max_wire_bytes=max_wire_bytes)
 
     def _mark_name_proof_page_unsupported(self) -> None:
         generation = getattr(self, 'generation', 0)

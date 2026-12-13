@@ -15,8 +15,6 @@ from typing import Callable, Optional, Sequence, Tuple, Union
 from . import constants
 from .blockchain import hash_header
 from .crypto import sha256d
-from .name_spv import name_expiration_at
-from .verifier import verify_tx_is_in_block
 
 
 MAX_NAME_STATE_PROOF_BYTES = 1_048_576
@@ -546,6 +544,11 @@ def verify_name_state_proof(
         raise NameStateBadAnchor("response block hash differs from a local header hash")
     if commitment_header.get("prev_block_hash") != state_hash:
         raise NameStateBadAnchor("commitment header is not the state header's direct child")
+
+    # Import lazily to keep the pure wire/parser module free of the legacy
+    # Interface/Network import cycle. These modules are fully loaded by call time.
+    from .name_spv import name_expiration_at
+    from .verifier import verify_tx_is_in_block
 
     coinbase = _parse_coinbase(proof.coinbase)
     try:
