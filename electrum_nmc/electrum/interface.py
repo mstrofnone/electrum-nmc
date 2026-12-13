@@ -1543,6 +1543,8 @@ class Interface(Logger):
         generation = getattr(self, 'generation', 0)
         if getattr(self, '_features_generation', None) != generation:
             features = await self.session.send_request('server.features')
+            if not isinstance(features, dict):
+                raise RequestCorrupted('server.features response should be a dict')
             page_capability = None
             state_capability = None
             page_error = None

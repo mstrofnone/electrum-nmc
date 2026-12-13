@@ -175,6 +175,12 @@ class TestNameStateInterface(unittest.IsolatedAsyncioTestCase):
                 await interface.name_get_state_proof(NAME.hex())
             interface.session.send_request_with_wire_bytes.assert_not_awaited()
 
+    async def test_non_dict_features_fail_closed(self):
+        interface = make_interface()
+        interface.session.send_request.return_value = None
+        with self.assertRaises(RequestCorrupted):
+            await interface.get_name_state_proof_features()
+
     async def test_malformed_legacy_capability_does_not_block_state_capability(self):
         interface = make_interface()
         interface.session.send_request.return_value = {
