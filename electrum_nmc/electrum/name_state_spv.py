@@ -348,7 +348,8 @@ def verify_radix_proof(
             prefix_length = reader.u16()
             prefix = _parse_prefix(reader, prefix_length)
             child = reader.take(32)
-            if child == ZERO32 or depth + prefix_length > 256:
+            if (child == ZERO32 or depth >= 255
+                    or prefix_length > 255 - depth):
                 raise NameStateBadProof("invalid extension")
             matched = prefix == query_bits[depth:depth + prefix_length]
             frames.append((depth, kind, prefix, child, matched))

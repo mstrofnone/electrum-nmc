@@ -139,6 +139,23 @@ class TestRadixProofs(unittest.TestCase):
         self.assertEqual(1, proof[1])
         self.assertIsNone(verify_radix_proof(proof, b'query', root, key_hash=key_hash))
 
+    def test_depth_256_terminal_extension_is_noncanonical(self):
+        # Core C++ requires an extension to leave a bit for its branch child.
+        proof = bytes.fromhex(
+            '01010100010001767076abe2c881d27371d9f89e4e44ae3c9129fe46181c7752ae3ef99b87dd'
+            '001111111111111111111111111111111111111111111111111111111111111111')
+        root = bytes.fromhex(
+            'f9a7e135daff54a0902e2901ef74bc7fe3df4055ec7167fc9291873bf23986e7')
+        with self.assertRaises(NameStateBadProof):
+            verify_radix_proof(proof, NAME, root)
+
+        # Exercise the same malicious twin through the complete anchored API.
+        anchor = make_anchor({}, NAME)
+        replace_coinbase(anchor, make_coinbase(root))
+        replace_radix_proof(anchor, proof)
+        with self.assertRaises(NameStateBadProof):
+            verify_anchor(anchor, NAME)
+
     def test_proof_version_terminal_tag_root_and_resource_failures(self):
         root, proof, unused = prove({NAME: make_record()}, NAME)
         cases = []
