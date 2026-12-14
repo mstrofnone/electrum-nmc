@@ -229,6 +229,11 @@ class _Reader:
     def u8(self) -> int:
         return self.take(1)[0]
 
+    def peek_u8(self) -> int:
+        if not self.remaining:
+            raise self.error_class("truncated or excessive length")
+        return self.data[self.offset]
+
     def u16(self) -> int:
         return int.from_bytes(self.take(2), "little")
 
@@ -362,7 +367,7 @@ def verify_radix_proof(
                 raise NameStateBadProof("matching extension is not an absence terminal")
             if matched and index == frame_count - 1 and terminal == 2:
                 raise NameStateBadProof("extension child cannot be a leaf")
-            if index + 1 < frame_count and reader.data[reader.offset] != 0:
+            if index + 1 < frame_count and reader.peek_u8() != 0:
                 raise NameStateBadProof("continuing extension child must be a branch")
         else:
             raise NameStateBadProof("unknown internal radix frame")

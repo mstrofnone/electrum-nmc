@@ -156,6 +156,18 @@ class TestRadixProofs(unittest.TestCase):
         with self.assertRaises(NameStateBadProof):
             verify_anchor(anchor, NAME)
 
+    def test_truncated_continuing_extension_is_bad_proof(self):
+        proof = bytes.fromhex(
+            '01020200010100001111111111111111111111111111111111111111111111111111111111111111')
+        with self.assertRaises(NameStateBadProof):
+            verify_radix_proof(proof, NAME, bytes(32))
+
+        anchor = make_anchor({}, NAME)
+        replace_coinbase(anchor, make_coinbase(b'\x11' * 32))
+        replace_radix_proof(anchor, proof)
+        with self.assertRaises(NameStateBadProof):
+            verify_anchor(anchor, NAME)
+
     def test_proof_version_terminal_tag_root_and_resource_failures(self):
         root, proof, unused = prove({NAME: make_record()}, NAME)
         cases = []
